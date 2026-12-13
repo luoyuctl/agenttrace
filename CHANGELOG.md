@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.11.0 - 2026-12-13
+
+### Added
+
+- SOTA pricing/diagnostics/security engine, provenance, and refactored Explorer TUI ([#329](https://github.com/luoyuctl/agenttrace/pull/329))
+
+### Fixed
+
+- **install:** Detect architecture when PSReadLine shadows RuntimeInformation ([#314](https://github.com/luoyuctl/agenttrace/pull/314))
+- **parser:** Clamp cache counts to cache-inclusive input ([#316](https://github.com/luoyuctl/agenttrace/pull/316))
+- **install:** Honor AGENTTRACE_VERSION in install.ps1 and fix pinning docs ([#317](https://github.com/luoyuctl/agenttrace/pull/317))
+
+### Build and CI
+
+- Migrate retired macos-14 runner to macos-15 ([#330](https://github.com/luoyuctl/agenttrace/pull/330))
+
+### Dependencies
+
+- **deps:** Bump cargo group, migrate to ureq 3 (supersedes #309) ([#318](https://github.com/luoyuctl/agenttrace/pull/318))
+
+### Maintenance
+
+- Slim the repository root from 33 to 22 entries ([#313](https://github.com/luoyuctl/agenttrace/pull/313))
+- **install:** Drop the Windows CMD installer ([#315](https://github.com/luoyuctl/agenttrace/pull/315))
+
 ## v0.10.0 - 2026-10-04
 
 ### Added
