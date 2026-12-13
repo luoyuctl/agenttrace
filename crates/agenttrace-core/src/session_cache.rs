@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) const SESSION_CACHE_SCHEMA_VERSION: i64 = 27;
-const SQLITE_SNAPSHOT_SCHEMA_VERSION: i64 = 6;
+pub(crate) const SESSION_CACHE_SCHEMA_VERSION: i64 = 28;
+const SQLITE_SNAPSHOT_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionCache {
@@ -118,12 +118,46 @@ struct GoMetrics {
     tokens_output: i64,
     #[serde(default, rename = "TokensCacheW")]
     tokens_cache_w: i64,
+    #[serde(
+        default,
+        rename = "TokensCacheW1h",
+        skip_serializing_if = "is_zero_i64"
+    )]
+    tokens_cache_w_1h: i64,
     #[serde(default, rename = "TokensCacheR")]
     tokens_cache_r: i64,
+    #[serde(
+        default,
+        rename = "PeakPromptTokens",
+        skip_serializing_if = "is_zero_i64"
+    )]
+    peak_prompt_tokens: i64,
+    #[serde(
+        default,
+        rename = "PeakContextLimit",
+        skip_serializing_if = "is_zero_usize"
+    )]
+    peak_context_limit: usize,
+    #[serde(
+        default,
+        rename = "CacheBustEvents",
+        skip_serializing_if = "is_zero_usize"
+    )]
+    cache_bust_events: usize,
+    #[serde(default, rename = "CacheBustCost", skip_serializing_if = "is_zero_f64")]
+    cache_bust_cost: f64,
     #[serde(default, rename = "GapsSec")]
     gaps_sec: Vec<f64>,
     #[serde(default, rename = "ModelUsed")]
     model_used: String,
+    #[serde(default, rename = "Provider", skip_serializing_if = "String::is_empty")]
+    provider: String,
+    #[serde(
+        default,
+        rename = "ModelUsage",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    model_usage: BTreeMap<String, crate::ModelUsage>,
     #[serde(default, rename = "SourceTool")]
     source_tool: String,
     #[serde(default, rename = "SessionStart")]
@@ -252,15 +286,27 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
 pub fn load_session_cache() -> SessionCache {
     let path = session_cache_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = fs::read(&path) else {
         return SessionCache {
             path,
             ..SessionCache::default()
         };
     };
-    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Object(mut doc)) = serde_json::from_slice::<Value>(&raw) else {
         return SessionCache {
             path,
             ..SessionCache::default()
@@ -273,30 +319,24 @@ pub fn load_session_cache() -> SessionCache {
             ..SessionCache::default()
         };
     }
-    let raw_entries = doc
-        .get("entries")
-        .and_then(Value::as_object)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter(|(_, value)| decode_cache_entry_header(value).is_some())
-                .map(|(path, value)| (path.clone(), value.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let dirs = doc
-        .get("dirs")
-        .and_then(Value::as_object)
-        .map(|dirs| {
-            dirs.iter()
-                .filter_map(|(path, value)| {
-                    serde_json::from_value::<DirCacheEntry>(value.clone())
-                        .ok()
-                        .map(|entry| (path.clone(), entry))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let raw_entries = match doc.remove("entries") {
+        Some(Value::Object(entries)) => entries
+            .into_iter()
+            .filter(|(_, value)| decode_cache_entry_header(value).is_some())
+            .collect(),
+        _ => BTreeMap::new(),
+    };
+    let dirs = match doc.remove("dirs") {
+        Some(Value::Object(dirs)) => dirs
+            .into_iter()
+            .filter_map(|(path, value)| {
+                serde_json::from_value::<DirCacheEntry>(value)
+                    .ok()
+                    .map(|entry| (path, entry))
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    };
     SessionCache {
         path,
         raw_entries,
@@ -686,9 +726,16 @@ impl GoMetrics {
             tokens_input: metrics.tokens_input,
             tokens_output: metrics.tokens_output,
             tokens_cache_w: metrics.tokens_cache_w,
+            tokens_cache_w_1h: metrics.tokens_cache_w_1h,
             tokens_cache_r: metrics.tokens_cache_r,
+            peak_prompt_tokens: metrics.peak_prompt_tokens,
+            peak_context_limit: metrics.peak_context_limit,
+            cache_bust_events: metrics.cache_bust_events,
+            cache_bust_cost: metrics.cache_bust_cost,
             gaps_sec: metrics.gaps_sec.clone(),
             model_used: metrics.model_used.clone(),
+            provider: metrics.provider.clone(),
+            model_usage: metrics.model_usage.clone(),
             source_tool: metrics.source_tool.clone(),
             session_start: metrics.session_start.clone(),
             session_end: metrics.session_end.clone(),
@@ -724,10 +771,17 @@ impl GoMetrics {
             tokens_input: self.tokens_input,
             tokens_output: self.tokens_output,
             tokens_cache_w: self.tokens_cache_w,
+            tokens_cache_w_1h: self.tokens_cache_w_1h,
             tokens_cache_r: self.tokens_cache_r,
+            peak_prompt_tokens: self.peak_prompt_tokens,
+            peak_context_limit: self.peak_context_limit,
+            cache_bust_events: self.cache_bust_events,
+            cache_bust_cost: self.cache_bust_cost,
             timestamps: Vec::new(),
             gaps_sec: self.gaps_sec,
             model_used: self.model_used,
+            provider: self.provider,
+            model_usage: self.model_usage,
             source_tool: self.source_tool,
             session_start: self.session_start,
             session_end: self.session_end,
@@ -908,7 +962,7 @@ mod tests {
         store_sqlite_snapshot_at(&database, &snapshot, &[session]).expect("store snapshot");
         let raw = fs::read_to_string(&snapshot).expect("read snapshot");
         let doc: serde_json::Value = serde_json::from_str(&raw).expect("snapshot json");
-        assert_eq!(doc["schema_version"], 6);
+        assert_eq!(doc["schema_version"], 7);
         assert_eq!(
             doc.pointer("/sessions/0/Metrics/Provenance/Tokens")
                 .and_then(serde_json::Value::as_str),

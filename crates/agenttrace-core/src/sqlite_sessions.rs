@@ -17,7 +17,9 @@ struct SqliteSessionAgg {
     id: String,
     title: String,
     model: String,
+    provider: String,
     models: BTreeSet<String>,
+    model_usage: std::collections::BTreeMap<String, crate::ModelUsage>,
     start_unix: f64,
     end_unix: f64,
     events: usize,
@@ -224,8 +226,8 @@ fn query_opencode_sqlite_sessions(path: &Path, since: Option<DateTime<Utc>>) -> 
     if aggs.is_empty() {
         return Vec::new();
     }
-    add_opencode_sqlite_messages(&db, &mut aggs);
-    add_opencode_sqlite_parts(&db, &mut aggs);
+    let message_models = add_opencode_sqlite_messages(&db, &mut aggs);
+    add_opencode_sqlite_parts(&db, &mut aggs, &message_models);
 
     aggs.into_values()
         .map(|mut agg| {
@@ -292,16 +294,30 @@ fn opencode_sqlite_session_rows(
     rows.filter_map(Result::ok).collect()
 }
 
-fn add_opencode_sqlite_messages(db: &Connection, aggs: &mut HashMap<String, SqliteSessionAgg>) {
-    let Ok(mut stmt) = db.prepare("select session_id, data from message") else {
-        return;
+fn add_opencode_sqlite_messages(
+    db: &Connection,
+    aggs: &mut HashMap<String, SqliteSessionAgg>,
+) -> HashMap<String, String> {
+    let mut message_models = HashMap::new();
+    let has_id = sqlite_has_column(db, "message", "id");
+    let sql = if has_id {
+        "select id, session_id, data from message"
+    } else {
+        "select '', session_id, data from message"
+    };
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return message_models;
     };
     let Ok(rows) = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     }) else {
-        return;
+        return message_models;
     };
-    for (session_id, raw) in rows.filter_map(Result::ok) {
+    for (msg_id, session_id, raw) in rows.filter_map(Result::ok) {
         let Some(agg) = aggs.get_mut(&session_id) else {
             continue;
         };
@@ -318,24 +334,48 @@ fn add_opencode_sqlite_messages(db: &Connection, aggs: &mut HashMap<String, Sqli
         let model = opencode_sqlite_message_model(&doc);
         if !model.is_empty() {
             agg.models.insert(model.clone());
-            agg.model = model;
+            agg.model = model.clone();
+            if !msg_id.is_empty() {
+                message_models.insert(msg_id, model);
+            }
+        }
+        if agg.provider.is_empty() {
+            let provider = opencode_sqlite_message_provider(&doc);
+            if !provider.is_empty() {
+                agg.provider = provider;
+            }
         }
         if add_opencode_sqlite_message_tokens(agg, &doc) {
             agg.message_tokens += 1;
         }
     }
+    message_models
 }
 
-fn add_opencode_sqlite_parts(db: &Connection, aggs: &mut HashMap<String, SqliteSessionAgg>) {
-    let Ok(mut stmt) = db.prepare("select session_id, data from part") else {
+fn add_opencode_sqlite_parts(
+    db: &Connection,
+    aggs: &mut HashMap<String, SqliteSessionAgg>,
+    message_models: &HashMap<String, String>,
+) {
+    let has_msg_id = sqlite_has_column(db, "part", "message_id");
+    let sql = if has_msg_id {
+        "select session_id, message_id, data from part"
+    } else {
+        "select session_id, '', data from part"
+    };
+    let Ok(mut stmt) = db.prepare(sql) else {
         return;
     };
     let Ok(rows) = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            row.get::<_, String>(2)?,
+        ))
     }) else {
         return;
     };
-    for (session_id, raw) in rows.filter_map(Result::ok) {
+    for (session_id, message_id, raw) in rows.filter_map(Result::ok) {
         let Some(agg) = aggs.get_mut(&session_id) else {
             continue;
         };
@@ -345,7 +385,16 @@ fn add_opencode_sqlite_parts(db: &Connection, aggs: &mut HashMap<String, SqliteS
         match string(doc.get("type")) {
             "step-finish" => {
                 if agg.message_tokens == 0 {
-                    add_opencode_step_finish_tokens(agg, &doc);
+                    let owner_model = (!message_id.is_empty())
+                        .then(|| message_models.get(&message_id).map(String::as_str))
+                        .flatten()
+                        .or_else(|| {
+                            let m = string(doc.get("messageID"));
+                            (!m.is_empty())
+                                .then(|| message_models.get(m).map(String::as_str))
+                                .flatten()
+                        });
+                    add_opencode_step_finish_tokens(agg, &doc, owner_model);
                 }
             }
             "tool" => {
@@ -370,12 +419,20 @@ fn add_opencode_sqlite_message_tokens(
     };
     let (input, output, cache_read, cache_write) = add_opencode_tokens_from_map(agg, tokens);
     let mut model = opencode_sqlite_message_model(doc);
-    if model.is_empty() {
+    if model.is_empty() && agg.models.len() <= 1 {
         model = agg.model.clone();
     }
     if !model.is_empty() {
-        agg.usage_cost += token_cost_raw(input, output, cache_write, cache_read, &model);
+        let cost = token_cost_raw(input, output, cache_write, cache_read, &model);
+        agg.usage_cost += cost;
         agg.usage_cost_set = true;
+        let entry = agg.model_usage.entry(model).or_default();
+        entry.input += input;
+        entry.output += output;
+        entry.cache_write += cache_write;
+        entry.cache_read += cache_read;
+        entry.cost_estimated += cost;
+        entry.calls += 1;
     }
     true
 }
@@ -383,14 +440,28 @@ fn add_opencode_sqlite_message_tokens(
 fn add_opencode_step_finish_tokens(
     agg: &mut SqliteSessionAgg,
     doc: &serde_json::Map<String, Value>,
+    owner_model: Option<&str>,
 ) {
     let Some(tokens) = doc.get("tokens").and_then(Value::as_object) else {
         return;
     };
     let (input, output, cache_read, cache_write) = add_opencode_tokens_from_map(agg, tokens);
-    if !agg.model.is_empty() {
-        agg.usage_cost += token_cost_raw(input, output, cache_write, cache_read, &agg.model);
+    // Attribute step-finish tokens to the owning message's model; fall back to `agg.model`
+    // only when the session uses a single model so mixed-model tokens are never misattributed.
+    let model = owner_model
+        .filter(|m| !m.is_empty())
+        .or_else(|| (agg.models.len() <= 1 && !agg.model.is_empty()).then_some(agg.model.as_str()));
+    if let Some(model) = model {
+        let cost = token_cost_raw(input, output, cache_write, cache_read, model);
+        agg.usage_cost += cost;
         agg.usage_cost_set = true;
+        let entry = agg.model_usage.entry(model.to_string()).or_default();
+        entry.input += input;
+        entry.output += output;
+        entry.cache_write += cache_write;
+        entry.cache_read += cache_read;
+        entry.cost_estimated += cost;
+        entry.calls += 1;
     }
 }
 
@@ -430,6 +501,17 @@ fn opencode_sqlite_message_model(doc: &serde_json::Map<String, Value>) -> String
     doc.get("model")
         .and_then(Value::as_object)
         .map(|model| string(model.get("modelID")).to_string())
+        .unwrap_or_default()
+}
+
+fn opencode_sqlite_message_provider(doc: &serde_json::Map<String, Value>) -> String {
+    let direct = string(doc.get("providerID")).trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    doc.get("model")
+        .and_then(Value::as_object)
+        .map(|model| string(model.get("providerID")).trim().to_string())
         .unwrap_or_default()
 }
 
@@ -495,6 +577,20 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
     } else {
         crate::pricing::pricing_source_for(&model)
     };
+    let pricing_match_status = if multiple_models {
+        "mixed_models".to_string()
+    } else {
+        crate::pricing::pricing_match_status(&model).to_string()
+    };
+    let mut model_usage = agg.model_usage;
+    for usage in model_usage.values_mut() {
+        usage.cost_estimated = crate::round4(usage.cost_estimated);
+    }
+    let provider = if !agg.provider.is_empty() {
+        agg.provider.to_ascii_lowercase()
+    } else {
+        crate::pricing::extract_explicit_provider(&model).unwrap_or_default()
+    };
     let mut metrics = Metrics {
         events_total: agg.events,
         user_messages: agg.user_messages,
@@ -508,6 +604,8 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
         tokens_cache_w: agg.cache_write_tokens,
         tokens_cache_r: agg.cache_read_tokens,
         model_used: model,
+        provider,
+        model_usage,
         source_tool: agg.source_tool,
         session_start: unix_seconds_rfc3339(agg.start_unix),
         session_end: unix_seconds_rfc3339(agg.end_unix),
@@ -527,6 +625,7 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
                 "calculated_from_tokens".to_string()
             },
             pricing_source,
+            pricing_match_status,
         },
         ..Metrics::default()
     };
