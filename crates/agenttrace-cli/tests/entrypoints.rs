@@ -116,21 +116,52 @@ fn waste_json_and_extended_ci_gates_work() {
     let doc: serde_json::Value = serde_json::from_slice(&waste.stdout).expect("parse waste json");
     assert!(doc["waste_score"].as_i64().is_some());
     assert!(doc["cache"]["hit_rate"].as_f64().is_some());
+    assert!(
+        doc.get("session").is_none(),
+        "waste JSON must omit prompt-derived session name"
+    );
 
-    // Cost budget gate triggers exit code 2 when exceeded.
+    // --clear-cache combined with JSON action must keep stdout valid JSON.
+    let cache_dir =
+        std::env::temp_dir().join(format!("agenttrace-clear-cache-{}", std::process::id()));
+    let clear_json = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .env("AGENTTRACE_SESSION_CACHE_DIR", &cache_dir)
+        .args(["--clear-cache", "--demo", "--waste", "-f", "json"])
+        .output()
+        .expect("run clear-cache with waste json");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    assert!(
+        clear_json.status.success(),
+        "clear-cache waste json failed: {clear_json:?}"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&clear_json.stdout).expect("stdout must remain valid JSON");
+    assert!(parsed["waste_score"].as_i64().is_some());
+
+    // Gate flags without --overview must be rejected rather than silently ignored.
+    let bad_gate = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .args(["--demo", "--waste", "--fail-on-secrets"])
+        .output()
+        .expect("run gate without overview");
+    assert!(!bad_gate.status.success());
+    assert!(String::from_utf8_lossy(&bad_gate.stderr).contains("--overview"));
+
+    // Cost budget gate triggers exit code 2 when exceeded (including spaced arg before -d / flags).
     let gate = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
-        .args(["--demo", "--overview", "--max-cost-usd", "0.0001"])
+        .args(["--max-cost-usd", "0.0001", "--demo", "--overview"])
         .output()
         .expect("run cost gate");
     assert_eq!(gate.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&gate.stderr).contains("total estimated cost"));
 
-    // Secret exposure gate triggers exit code 2 without leaking the secret value.
+    // Secret exposure gate triggers exit code 2 without leaking the secret value,
+    // both via `-d <dir>` and via positional `<file>` with `--overview`.
     let tmp = std::env::temp_dir().join(format!("agenttrace-secret-gate-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("create temp dir");
     let fake_token = format!("{}{}", "ghp_", "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f");
+    let leak_file = tmp.join("leak.jsonl");
     std::fs::write(
-        tmp.join("leak.jsonl"),
+        &leak_file,
         format!(
             "{{\"role\":\"user\",\"content\":\"check\",\"timestamp\":\"2026-06-01T10:00:00Z\"}}\n{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"leaked={fake_token}\",\"timestamp\":\"2026-06-01T10:00:01Z\"}}\n"
         ),
@@ -151,5 +182,15 @@ fn waste_json_and_extended_ci_gates_work() {
     assert!(stderr.contains("secret exposure"), "{stderr}");
     assert!(!stderr.contains(&fake_token));
     assert!(!stdout.contains(&fake_token));
+
+    let positional_gate = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .args([
+            "--overview",
+            "--fail-on-secrets",
+            leak_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run positional overview secret gate");
+    assert_eq!(positional_gate.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(tmp);
 }

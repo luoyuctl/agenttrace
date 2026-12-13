@@ -267,6 +267,9 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     validate_primary_action(&args)?;
     validate_gate_thresholds(&args)?;
+    if has_overview_gate(&args) && !args.overview {
+        bail!("{}", tr(language, "cli.err.gate_requires_overview"));
+    }
     if matches!(args.format.as_str(), "markdown" | "md" | "html")
         && !(args.overview
             || args.audit
@@ -285,7 +288,12 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
 
     if args.clear_cache {
         agenttrace_core::clear_session_cache()?;
-        write_stdout(&format!("{}\n", tr(language, "cli.msg.cache_cleared")))?;
+        let msg = tr(language, "cli.msg.cache_cleared");
+        if args.format == "json" && has_session_action(&args) {
+            eprintln!("{msg}");
+        } else {
+            write_stdout(&format!("{msg}\n"))?;
+        }
         if !has_session_action(&args) {
             return Ok(());
         }
@@ -421,6 +429,7 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
     }
 
     if (args.latest || args.path.is_some())
+        && !args.overview
         && !args.sessions
         && !args.diagnostics
         && args.inspect.is_none()
@@ -716,6 +725,7 @@ fn flag_takes_value(arg: &OsString) -> bool {
             | "--search-limit"
             | "--fail-under-health"
             | "--max-tool-fail-rate"
+            | "--max-cost-usd"
             | "--baseline"
             | "--baseline-max-duration-delta-pct"
             | "--baseline-max-cost-delta-pct"
@@ -1337,6 +1347,14 @@ fn validate_primary_action(args: &Args) -> anyhow::Result<()> {
         bail!("{}", tr(language_of(args), "cli.err.latest_combo"));
     }
     Ok(())
+}
+
+fn has_overview_gate(args: &Args) -> bool {
+    args.fail_under_health > 0
+        || args.fail_on_critical
+        || args.max_tool_fail_rate.is_some()
+        || args.max_cost_usd.is_some()
+        || args.fail_on_secrets
 }
 
 fn validate_gate_thresholds(args: &Args) -> anyhow::Result<()> {

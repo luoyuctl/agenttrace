@@ -2086,22 +2086,115 @@ fn line_head(line: &str, max_bytes: usize) -> &str {
     &line[..end]
 }
 
-// Fast sniff so multi-MB non-Codex JSONL files skip a full Codex line-decode pass.
+/// Extracts a simple unescaped top-level JSON string field (e.g. `"type"`) from the prefix
+/// of a JSON object line without allocating or misreading nested objects.
+fn top_level_json_string_field<'a>(line: &'a str, target_key: &str) -> Option<&'a str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth: usize = 1;
+    let mut expect_key = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'{' | b'[' => {
+                depth += 1;
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            b',' => {
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        escaped = true;
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let s = &line[start..i];
+                i += 1;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    // Skip whitespace and check for ':'
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if !escaped && s == target_key && bytes.get(i) == Some(&b'"') {
+                            let val_start = i + 1;
+                            i += 1;
+                            let mut val_escaped = false;
+                            while i < bytes.len() {
+                                if bytes[i] == b'\\' {
+                                    val_escaped = true;
+                                    i += 2;
+                                } else if bytes[i] == b'"' {
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if i < bytes.len() && !val_escaped {
+                                return Some(&line[val_start..i]);
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+// Fast sniff so multi-MB non-Codex JSONL files skip a full Codex line-decode pass,
+// while tolerating arbitrary JSON whitespace around colons.
 fn looks_like_codex_rollout(raw: &str) -> bool {
     raw.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .take(25)
         .any(|line| {
-            let head = line_head(line, 200);
-            head.contains(r#""type":"session_meta""#)
-                || head.contains(r#""type":"turn_context""#)
-                || head.contains(r#""type":"event_msg""#)
-                || head.contains(r#""type":"response_item""#)
-                || head.contains(r#""type": "session_meta""#)
-                || head.contains(r#""type": "turn_context""#)
-                || head.contains(r#""type": "event_msg""#)
-                || head.contains(r#""type": "response_item""#)
+            let head = line_head(line, 512);
+            matches!(
+                top_level_json_string_field(head, "type"),
+                Some("session_meta" | "turn_context" | "event_msg" | "response_item")
+            )
         })
 }
 
@@ -2109,12 +2202,11 @@ fn looks_like_codex_rollout(raw: &str) -> bool {
 // and compaction snapshots that the parser discards; skip them before JSON-decoding the line.
 fn codex_line_is_ignorable(line: &str) -> bool {
     let head = line_head(line, 160);
-    if head.contains(r#""type":"compacted""#) {
-        return true;
+    match top_level_json_string_field(head, "type") {
+        Some("compacted") => true,
+        Some("event_msg") => !line.contains("token_count"),
+        _ => false,
     }
-    head.contains(r#""type":"event_msg""#)
-        && !head.contains(r#""type":"token_count""#)
-        && !line.contains(r#""payload":{"type":"token_count""#)
 }
 
 /// Codex `token_count` events carry `last_token_usage` (the call that just finished) and
@@ -2158,7 +2250,12 @@ fn codex_token_count_usage(
         // Codex 0.145+ emits `cache_write_input_tokens`.
         cache_write = counts.get("cache_write_input_tokens").copied().unwrap_or(0);
     }
-    let input = (counts.get("input_tokens").copied().unwrap_or(0) - cache_read).max(0);
+    let raw_input = counts.get("input_tokens").copied().unwrap_or(0);
+    let cache_read = cache_read.max(0);
+    let cache_write = cache_write.max(0);
+    // Codex reports `input_tokens` inclusive of cached reads and (0.145+) cache writes;
+    // subtract both and clamp uncached input at 0 (preserving Go parity for total_token_usage deltas).
+    let input = (raw_input - cache_read - cache_write).max(0);
     // reasoning_output_tokens is a breakdown of output_tokens, not an addition to it.
     let output = counts.get("output_tokens").copied().unwrap_or(0);
 
@@ -2224,7 +2321,8 @@ fn parse_claude_code_jsonl(objs: &[JsonObject]) -> Option<Vec<Event>> {
     let mut events = Vec::new();
     let mut model = "unknown".to_string();
     let mut saw_claude = false;
-    let mut usage_by_message: BTreeMap<String, usize> = BTreeMap::new();
+    // message_id -> (event index, whether stored model_used came from an explicit message.model)
+    let mut usage_by_message: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     let mut cwd = String::new();
     for obj in objs.iter() {
         let typ = string(obj.get("type")).unwrap_or("");
@@ -2257,33 +2355,42 @@ fn parse_claude_code_jsonl(objs: &[JsonObject]) -> Option<Vec<Event>> {
                 };
                 // Track model switches per turn instead of freezing on the first turn,
                 // while ignoring synthetic stub messages so they never clobber the real model.
-                let turn_model = match string(message.get("model")).filter(|m| !m.is_empty()) {
-                    Some("<synthetic>") => "<synthetic>".to_string(),
+                let explicit_model = string(message.get("model")).filter(|m| !m.is_empty());
+                let (turn_model, turn_model_explicit) = match explicit_model {
+                    Some("<synthetic>") => ("<synthetic>".to_string(), false),
                     Some(next_model) => {
                         model = next_model.to_string();
-                        model.clone()
+                        (model.clone(), true)
                     }
-                    None => model.clone(),
+                    None => (model.clone(), false),
                 };
                 if let Some(usage) = message.get("usage").and_then(usage_from_value) {
                     // Streaming writes one row per content block, each repeating the
                     // message's usage with a growing output count. Fold them into one
                     // meta event per message id so input/cache are counted once.
                     let message_id = string(message.get("id")).unwrap_or("");
-                    match usage_by_message.get(message_id).copied() {
-                        Some(index) => {
+                    match usage_by_message.get_mut(message_id) {
+                        Some((index, stored_explicit)) => {
+                            let idx = *index;
                             for (key, value) in usage {
-                                let slot = events[index].usage.entry(key).or_insert(0);
+                                let slot = events[idx].usage.entry(key).or_insert(0);
                                 *slot = (*slot).max(value);
                             }
-                            if events[index].model_used == "unknown" && turn_model != "<synthetic>"
+                            // Allow a later explicit model on the same message to override an
+                            // inherited or unknown model from an earlier streaming chunk.
+                            if turn_model_explicit
+                                && (!*stored_explicit || events[idx].model_used == "unknown")
                             {
-                                events[index].model_used = turn_model.clone();
+                                events[idx].model_used = turn_model.clone();
+                                *stored_explicit = true;
                             }
                         }
                         None => {
                             if !message_id.is_empty() {
-                                usage_by_message.insert(message_id.to_string(), events.len());
+                                usage_by_message.insert(
+                                    message_id.to_string(),
+                                    (events.len(), turn_model_explicit),
+                                );
                             }
                             events.push(Event {
                                 role: "meta".to_string(),
@@ -3176,17 +3283,27 @@ fn opencode_session_provider(session: &Map<String, Value>) -> String {
         .get("model")
         .and_then(Value::as_object)
         .and_then(|model| string(model.get("providerID")))
-        .or_else(|| string(session.get("providerID")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            string(session.get("providerID"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
         .to_string()
 }
 
 fn opencode_message_provider(msg: &Map<String, Value>) -> String {
     string(msg.get("providerID"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             msg.get("model")
                 .and_then(Value::as_object)
                 .and_then(|model| string(model.get("providerID")))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or("")
         .to_string()
@@ -3689,16 +3806,19 @@ fn jsonl_objects(raw: &str) -> impl Iterator<Item = Map<String, Value>> + '_ {
 }
 
 // Claude Code emits large `progress`, `file-history-snapshot`, and `queue-operation` lines
-// that carry neither messages nor usage; skipping them avoids megabytes of wasted JSON decode.
+// that carry neither messages nor usage; check ONLY the top-level `type` discriminator so
+// nested text mentioning those tokens in Pi/other transcripts is never dropped.
 fn jsonl_line_is_ignorable_noise(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.is_empty() {
         return true;
     }
-    let head = line_head(trimmed, 200);
-    head.contains(r#""type":"file-history-snapshot""#)
-        || head.contains(r#""type":"queue-operation""#)
-        || (head.contains(r#""type":"progress""#) && !head.contains(r#""message""#))
+    let head = line_head(trimmed, 512);
+    match top_level_json_string_field(head, "type") {
+        Some("file-history-snapshot" | "queue-operation") => true,
+        Some("progress") => !head.contains(r#""message""#),
+        _ => false,
+    }
 }
 
 fn parse_jsonl_value_lenient(line: &str) -> Option<Value> {

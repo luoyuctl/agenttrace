@@ -67,6 +67,8 @@ pub struct PriceBreakdown {
     pub input: f64,
     pub output: f64,
     pub cache_write: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<f64>,
     pub cache_read: f64,
     pub total: f64,
 }
@@ -103,6 +105,7 @@ fn current_cost_estimate(
         input: rate.input,
         output: rate.output,
         cache_write: rate.cw,
+        cache_write_1h: (tokens.cache_write_1h > 0).then(|| rate.effective_cw_1h()),
         cache_read: rate.cr,
         total: 0.0,
     };
@@ -110,6 +113,7 @@ fn current_cost_estimate(
         input: round4(tokens.input as f64 / 1e6 * rate.input),
         output: round4(tokens.output as f64 / 1e6 * rate.output),
         cache_write: round4(rate.cache_write_cost(tokens.cache_write, tokens.cache_write_1h)),
+        cache_write_1h: None,
         cache_read: round4(tokens.cache_read as f64 / 1e6 * rate.cr),
         total: 0.0,
     };
@@ -232,74 +236,136 @@ pub fn cost_audit_with_language(sessions: &[Session], language: Language) -> Cos
     #[derive(Default)]
     struct Aggregate {
         sessions: usize,
-        model_provider: String,
         tokens: TokenBreakdown,
         cost: f64,
         specific: usize,
         fallback: usize,
         unknown: usize,
     }
-    let mut rows: BTreeMap<(String, String), Aggregate> = BTreeMap::new();
+    let mut rows: BTreeMap<(String, String, String), Aggregate> = BTreeMap::new();
     let mut coverage = PricingCoverage::default();
     let mut unpriced_models = BTreeSet::new();
     for session in sessions {
         let provider = session.metrics.source_tool.clone();
         let session_model = normalized_model(&session.metrics.model_used);
-        if matches!(session_model.as_str(), "default" | "unknown" | "multiple") {
-            coverage.unpriced_or_unknown_sessions += 1;
-            if session_model != "multiple" {
-                unpriced_models.insert(session_model.clone());
+
+        // For mixed-model sessions with consistent per-model attribution, split spend accurately
+        // across models and account for any unattributed remainder so no tokens are dropped.
+        if session.metrics.model_usage.len() > 1 {
+            let mut attributed_in = 0i64;
+            let mut attributed_out = 0i64;
+            let mut attributed_cw = 0i64;
+            let mut attributed_cw_1h = 0i64;
+            let mut attributed_cr = 0i64;
+            let mut attributed_cost = 0.0f64;
+            for usage in session.metrics.model_usage.values() {
+                attributed_in += usage.input;
+                attributed_out += usage.output;
+                attributed_cw += usage.cache_write;
+                attributed_cw_1h += usage.cache_write_1h;
+                attributed_cr += usage.cache_read;
+                attributed_cost += usage.cost_estimated;
             }
-        } else if pricing::has_specific_price(&session_model) {
+            let rem_in = session.metrics.tokens_input - attributed_in;
+            let rem_out = session.metrics.tokens_output - attributed_out;
+            let rem_cw = session.metrics.tokens_cache_w - attributed_cw;
+            let rem_cw_1h = session.metrics.tokens_cache_w_1h - attributed_cw_1h;
+            let rem_cr = session.metrics.tokens_cache_r - attributed_cr;
+            let breakdown_consistent =
+                rem_in >= 0 && rem_out >= 0 && rem_cw >= 0 && rem_cw_1h >= 0 && rem_cr >= 0;
+
+            if breakdown_consistent {
+                let mut has_unknown = false;
+                let mut has_fallback = false;
+                for (raw_model, usage) in &session.metrics.model_usage {
+                    let model = normalized_model(raw_model);
+                    // Only attach an explicit provider from the model name in mixed-model sessions
+                    // to avoid misattributing secondary models to the primary session provider.
+                    let model_provider =
+                        pricing::extract_explicit_provider(&model).unwrap_or_default();
+                    let row = rows
+                        .entry((provider.clone(), model_provider, model.clone()))
+                        .or_default();
+                    row.sessions += 1;
+                    row.tokens.input += usage.input;
+                    row.tokens.output += usage.output;
+                    row.tokens.cache_write += usage.cache_write;
+                    row.tokens.cache_write_1h += usage.cache_write_1h;
+                    row.tokens.cache_read += usage.cache_read;
+                    row.tokens.total +=
+                        usage.input + usage.output + usage.cache_write + usage.cache_read;
+                    row.cost += usage.cost_estimated;
+                    if matches!(model.as_str(), "default" | "unknown" | "multiple") {
+                        row.unknown += 1;
+                        has_unknown = true;
+                        if model != "multiple" {
+                            unpriced_models.insert(model);
+                        }
+                    } else if pricing::has_specific_price(&model) {
+                        row.specific += 1;
+                    } else {
+                        row.fallback += 1;
+                        has_fallback = true;
+                        unpriced_models.insert(model);
+                    }
+                }
+                let rem_total = rem_in + rem_out + rem_cw + rem_cr;
+                if rem_total > 0 {
+                    let rem_cost = (session.metrics.cost_estimated - attributed_cost).max(0.0);
+                    let row = rows
+                        .entry((provider, String::new(), "unknown".to_string()))
+                        .or_default();
+                    row.sessions += 1;
+                    row.tokens.input += rem_in;
+                    row.tokens.output += rem_out;
+                    row.tokens.cache_write += rem_cw;
+                    row.tokens.cache_write_1h += rem_cw_1h;
+                    row.tokens.cache_read += rem_cr;
+                    row.tokens.total += rem_total;
+                    row.cost += rem_cost;
+                    row.unknown += 1;
+                    has_unknown = true;
+                    unpriced_models.insert("unknown".to_string());
+                }
+                if has_unknown {
+                    coverage.unpriced_or_unknown_sessions += 1;
+                } else if has_fallback {
+                    coverage.fallback_priced_sessions += 1;
+                } else {
+                    coverage.priced_sessions += 1;
+                }
+                continue;
+            }
+        }
+
+        let model = if session.metrics.model_usage.len() > 1 {
+            "multiple".to_string()
+        } else {
+            session_model
+        };
+        let model_provider = if model == "multiple" {
+            String::new()
+        } else if !session.metrics.provider.is_empty() {
+            session.metrics.provider.clone()
+        } else {
+            pricing::extract_explicit_provider(&model).unwrap_or_default()
+        };
+        if matches!(model.as_str(), "default" | "unknown" | "multiple") {
+            coverage.unpriced_or_unknown_sessions += 1;
+            if model != "multiple" {
+                unpriced_models.insert(model.clone());
+            }
+        } else if pricing::has_specific_price(&model) {
             coverage.priced_sessions += 1;
         } else {
             coverage.fallback_priced_sessions += 1;
-            unpriced_models.insert(session_model.clone());
+            unpriced_models.insert(model.clone());
         }
 
-        // For mixed-model sessions with per-model attribution, split spend accurately across models.
-        if session.metrics.model_usage.len() > 1 {
-            for (raw_model, usage) in &session.metrics.model_usage {
-                let model = normalized_model(raw_model);
-                let row = rows.entry((provider.clone(), model.clone())).or_default();
-                row.sessions += 1;
-                if row.model_provider.is_empty() {
-                    row.model_provider = pricing::extract_explicit_provider(&model)
-                        .unwrap_or_else(|| session.metrics.provider.clone());
-                }
-                row.tokens.input += usage.input;
-                row.tokens.output += usage.output;
-                row.tokens.cache_write += usage.cache_write;
-                row.tokens.cache_write_1h += usage.cache_write_1h;
-                row.tokens.cache_read += usage.cache_read;
-                row.tokens.total +=
-                    usage.input + usage.output + usage.cache_write + usage.cache_read;
-                row.cost += usage.cost_estimated;
-                if matches!(model.as_str(), "default" | "unknown" | "multiple") {
-                    row.unknown += 1;
-                    if model != "multiple" {
-                        unpriced_models.insert(model);
-                    }
-                } else if pricing::has_specific_price(&model) {
-                    row.specific += 1;
-                } else {
-                    row.fallback += 1;
-                    unpriced_models.insert(model);
-                }
-            }
-            continue;
-        }
-
-        let model = session_model;
-        let row = rows.entry((provider, model.clone())).or_default();
+        let row = rows
+            .entry((provider, model_provider, model.clone()))
+            .or_default();
         row.sessions += 1;
-        if row.model_provider.is_empty() {
-            row.model_provider = if !session.metrics.provider.is_empty() {
-                session.metrics.provider.clone()
-            } else {
-                pricing::extract_explicit_provider(&model).unwrap_or_default()
-            };
-        }
         row.tokens.input += session.metrics.tokens_input;
         row.tokens.output += session.metrics.tokens_output;
         row.tokens.cache_write += session.metrics.tokens_cache_w;
@@ -332,7 +398,7 @@ pub fn cost_audit_with_language(sessions: &[Session], language: Language) -> Cos
     );
     let mut by_provider_model = rows
         .into_iter()
-        .map(|((provider, model), row)| {
+        .map(|((provider, model_provider, model), row)| {
             let current = current_cost_estimate(&model, &row.tokens);
             let pricing_source = current
                 .as_ref()
@@ -369,7 +435,7 @@ pub fn cost_audit_with_language(sessions: &[Session], language: Language) -> Cos
                 .unwrap_or((None, None, None));
             ModelCostAudit {
                 provider,
-                model_provider: row.model_provider,
+                model_provider,
                 model,
                 pricing_source,
                 pricing_match_status,
@@ -406,6 +472,7 @@ pub fn cost_audit_with_language(sessions: &[Session], language: Language) -> Cos
         right_cost
             .total_cmp(&left_cost)
             .then_with(|| left.provider.cmp(&right.provider))
+            .then_with(|| left.model_provider.cmp(&right.model_provider))
             .then_with(|| left.model.cmp(&right.model))
     });
     CostAudit {
@@ -432,7 +499,6 @@ pub fn session_cost_audit_with_language(session: &Session, language: Language) -
         cache_read: session.metrics.tokens_cache_r,
         total: total_tokens(session),
     };
-    let current = current_cost_estimate(&model, &tokens);
     let pricing_match_status = if !session.metrics.provenance.pricing_match_status.is_empty() {
         session.metrics.provenance.pricing_match_status.clone()
     } else {
@@ -443,37 +509,132 @@ pub fn session_cost_audit_with_language(session: &Session, language: Language) -
     } else {
         pricing::extract_explicit_provider(&model).unwrap_or_default()
     };
-    let (pricing_status, pricing_note) = if model == "multiple" {
-        ("aggregate_estimate", tr(language, "gov.pricing.aggregate"))
-    } else if matches!(model.as_str(), "default" | "unknown") {
-        (
-            "unpriced_or_unknown",
-            tr(language, "gov.pricing.unknown_model_session"),
-        )
-    } else if pricing::has_specific_price(&model) {
-        ("catalog_estimate", tr(language, "gov.pricing.catalog"))
+
+    // For mixed-model sessions, reprice each model at its own rate when `model_usage` accounts
+    // for all session tokens; never reprice the entire session using only the dominant model's rate.
+    let (
+        pricing_source,
+        rates_per_million_usd,
+        component_cost_usd,
+        estimated_cost_usd,
+        pricing_status,
+        base_note,
+    ) = if session.metrics.model_usage.len() > 1 {
+        let (attr_in, attr_out, attr_cw, attr_cw_1h, attr_cr) = session
+            .metrics
+            .model_usage
+            .values()
+            .fold((0i64, 0i64, 0i64, 0i64, 0i64), |acc, u| {
+                (
+                    acc.0 + u.input,
+                    acc.1 + u.output,
+                    acc.2 + u.cache_write,
+                    acc.3 + u.cache_write_1h,
+                    acc.4 + u.cache_read,
+                )
+            });
+        let complete = attr_in == tokens.input
+            && attr_out == tokens.output
+            && attr_cw == tokens.cache_write
+            && attr_cw_1h == tokens.cache_write_1h
+            && attr_cr == tokens.cache_read
+            && !session
+                .metrics
+                .model_usage
+                .keys()
+                .any(|m| normalized_model(m) == "multiple");
+        if complete {
+            let mut in_cost = 0.0;
+            let mut out_cost = 0.0;
+            let mut cw_cost = 0.0;
+            let mut cr_cost = 0.0;
+            let mut has_unknown = false;
+            let mut has_fallback = false;
+            for (raw_model, usage) in &session.metrics.model_usage {
+                let m = normalized_model(raw_model);
+                let rate = pricing::lookup_price(&m);
+                in_cost += usage.input as f64 / 1e6 * rate.input;
+                out_cost += usage.output as f64 / 1e6 * rate.output;
+                cw_cost += rate.cache_write_cost(usage.cache_write, usage.cache_write_1h);
+                cr_cost += usage.cache_read as f64 / 1e6 * rate.cr;
+                if matches!(m.as_str(), "default" | "unknown") {
+                    has_unknown = true;
+                } else if !pricing::has_specific_price(&m) {
+                    has_fallback = true;
+                }
+            }
+            let total = round4(in_cost + out_cost + cw_cost + cr_cost);
+            let components = PriceBreakdown {
+                input: round4(in_cost),
+                output: round4(out_cost),
+                cache_write: round4(cw_cost),
+                cache_write_1h: None,
+                cache_read: round4(cr_cost),
+                total,
+            };
+            let (status, note) = if has_unknown {
+                (
+                    "unpriced_or_unknown",
+                    tr(language, "gov.pricing.unknown_model_session"),
+                )
+            } else if has_fallback {
+                ("fallback_estimate", tr(language, "gov.pricing.fallback"))
+            } else {
+                ("catalog_estimate", tr(language, "gov.pricing.catalog"))
+            };
+            (
+                pricing::pricing_source(),
+                None,
+                Some(components),
+                Some(total),
+                status,
+                note,
+            )
+        } else {
+            (
+                tr(language, "gov.pricing.multiple_models").to_string(),
+                None,
+                None,
+                None,
+                "aggregate_estimate",
+                tr(language, "gov.pricing.aggregate"),
+            )
+        }
     } else {
-        ("fallback_estimate", tr(language, "gov.pricing.fallback"))
+        let current = current_cost_estimate(&model, &tokens);
+        let (status, note) = if model == "multiple" {
+            ("aggregate_estimate", tr(language, "gov.pricing.aggregate"))
+        } else if matches!(model.as_str(), "default" | "unknown") {
+            (
+                "unpriced_or_unknown",
+                tr(language, "gov.pricing.unknown_model_session"),
+            )
+        } else if pricing::has_specific_price(&model) {
+            ("catalog_estimate", tr(language, "gov.pricing.catalog"))
+        } else {
+            ("fallback_estimate", tr(language, "gov.pricing.fallback"))
+        };
+        let source = current
+            .as_ref()
+            .map(|(source, _, _)| source.clone())
+            .unwrap_or_else(|| tr(language, "gov.pricing.multiple_models").to_string());
+        let (rates, components, total) = current
+            .map(|(_, rates, components)| {
+                let total = components.total;
+                (Some(rates), Some(components), Some(total))
+            })
+            .unwrap_or((None, None, None));
+        (source, rates, components, total, status, note)
     };
-    let pricing_note = if current.as_ref().is_some_and(|(_, _, components)| {
-        (components.total - session.metrics.cost_estimated).abs() > 0.0001
-    }) {
+    let pricing_note = if estimated_cost_usd
+        .is_some_and(|total| (total - session.metrics.cost_estimated).abs() > 0.0001)
+    {
         Message::new("gov.pricing.recalculated")
-            .arg("note", pricing_note)
+            .arg("note", base_note)
             .render_or(language, "")
     } else {
-        pricing_note.to_string()
+        base_note.to_string()
     };
-    let pricing_source = current
-        .as_ref()
-        .map(|(source, _, _)| source.clone())
-        .unwrap_or_else(|| tr(language, "gov.pricing.multiple_models").to_string());
-    let (rates_per_million_usd, component_cost_usd, estimated_cost_usd) = current
-        .map(|(_, rates, components)| {
-            let total = components.total;
-            (Some(rates), Some(components), Some(total))
-        })
-        .unwrap_or((None, None, None));
     SessionCostAudit {
         pricing_source,
         stored_pricing_source: if session.metrics.provenance.pricing_source.is_empty() {
@@ -615,6 +776,7 @@ pub fn recommendations_with_language(
                 .into_iter()
                 .collect::<Vec<_>>()
                 .join(",");
+            // Omit prompt-derived `session.name` so opening-prompt secrets are never echoed.
             items.push(recommendation(
                 "secret-exposure",
                 "critical",
@@ -623,11 +785,7 @@ pub fn recommendations_with_language(
                 Message::new("gov.rec.secret_exposure.rationale")
                     .arg("count", total)
                     .render_or(language, ""),
-                vec![
-                    format!("session={}", session.name),
-                    format!("secret_hits={total}"),
-                    format!("kinds={kinds}"),
-                ],
+                vec![format!("secret_hits={total}"), format!("kinds={kinds}")],
                 0.0,
                 0,
                 "high",
@@ -636,6 +794,15 @@ pub fn recommendations_with_language(
             ));
         }
         if session.metrics.cache_bust_events > 0 && session.metrics.cache_bust_cost >= 0.25 {
+            let mut evidence = Vec::new();
+            if session.diagnostics.secret_findings.is_empty() {
+                evidence.push(format!("session={}", session.name));
+            }
+            evidence.push(format!("cache_busts={}", session.metrics.cache_bust_events));
+            evidence.push(format!(
+                "cache_bust_cost=${:.4}",
+                session.metrics.cache_bust_cost
+            ));
             items.push(recommendation(
                 "cache-bust",
                 severity_from_cost(session.metrics.cache_bust_cost),
@@ -644,11 +811,7 @@ pub fn recommendations_with_language(
                 Message::new("gov.rec.cache_bust.rationale")
                     .arg("count", session.metrics.cache_bust_events)
                     .render_or(language, ""),
-                vec![
-                    format!("session={}", session.name),
-                    format!("cache_busts={}", session.metrics.cache_bust_events),
-                    format!("cache_bust_cost=${:.4}", session.metrics.cache_bust_cost),
-                ],
+                evidence,
                 session.metrics.cache_bust_cost,
                 0,
                 "high",
@@ -662,16 +825,21 @@ pub fn recommendations_with_language(
             .iter()
             .find(|item| item.severity == "high")
         {
+            let mut evidence = Vec::new();
+            if session.diagnostics.secret_findings.is_empty() {
+                evidence.push(format!("session={}", session.name));
+            }
+            evidence.push(format!(
+                "{}={} ({}x)",
+                ineff.kind, ineff.target, ineff.count
+            ));
             items.push(recommendation(
                 "file-inefficiency",
                 "medium",
                 "file_efficiency",
                 tr(language, "gov.rec.file_inefficiency.title"),
-                ineff.detail_for(language),
-                vec![
-                    format!("session={}", session.name),
-                    format!("{}={} ({}x)", ineff.kind, ineff.target, ineff.count),
-                ],
+                tr(language, "gov.rec.file_inefficiency.rationale").to_string(),
+                evidence,
                 session.metrics.cost_estimated * 0.1,
                 0,
                 "medium",
@@ -737,18 +905,9 @@ fn discover_configured_mcp_servers_from(paths: &[std::path::PathBuf]) -> BTreeSe
         if path.extension().and_then(|e| e.to_str()) == Some("toml") {
             // Match `[mcp_servers.<name>]` or `[mcp_servers."<name>"]` section headers only.
             for line in raw.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("[mcp_servers.")
-                    .and_then(|s| s.strip_suffix(']'))
-                {
-                    let name = rest
-                        .split('.')
-                        .next()
-                        .unwrap_or("")
-                        .trim_matches(['"', '\'', ' ']);
-                    if !name.is_empty() {
-                        servers.insert(name.to_string());
+                if let Some(rest) = line.trim().strip_prefix("[mcp_servers.") {
+                    if let Some(name) = parse_toml_mcp_server_key(rest) {
+                        servers.insert(name);
                     }
                 }
             }
@@ -765,6 +924,42 @@ fn discover_configured_mcp_servers_from(paths: &[std::path::PathBuf]) -> BTreeSe
         }
     }
     servers
+}
+
+fn parse_toml_mcp_server_key(rest: &str) -> Option<String> {
+    let rest = rest.trim_start();
+    let (name, tail) = if let Some(after_open) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(idx);
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        let end = end?;
+        (out, &after_open[end + 1..])
+    } else if let Some(after_open) = rest.strip_prefix('\'') {
+        let end = after_open.find('\'')?;
+        (after_open[..end].to_string(), &after_open[end + 1..])
+    } else {
+        let end = rest.find(['.', ']', ' ', '\t'])?;
+        (rest[..end].to_string(), &rest[end..])
+    };
+    let tail = tail.trim_start();
+    if !(tail.starts_with(']') || (tail.starts_with('.') && tail.contains(']'))) {
+        return None;
+    }
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 pub fn mcp_governance_with_configured(
@@ -808,21 +1003,14 @@ fn mcp_governance_inner(
             rows.entry(server.clone()).or_default();
         }
     }
-    let total_sessions = sessions.len();
     let items = rows
         .into_iter()
         .map(|(server, row)| {
             let invoked_sessions = row.invoked.len();
             let is_configured = configured.is_some_and(|set| set.contains(&server));
-            let (loaded_sessions, coverage_pct, estimated_schema_tokens) = if is_configured {
-                (
-                    Some(total_sessions),
-                    Some(pct(invoked_sessions as i64, total_sessions as i64)),
-                    Some(1_500),
-                )
-            } else {
-                (None, None, None)
-            };
+            // Local config shows which servers are configured now, not which historical
+            // sessions loaded them; never invent loaded_sessions or coverage_pct.
+            let estimated_schema_tokens = is_configured.then_some(1_500);
             let recommendation = if invoked_sessions == 0 && is_configured {
                 tr(language, "gov.mcp.unused_configured")
             } else if row.failed > 0 {
@@ -832,11 +1020,11 @@ fn mcp_governance_inner(
             };
             McpGovernanceItem {
                 server,
-                loaded_sessions,
+                loaded_sessions: None,
                 invoked_sessions,
                 tool_calls: row.calls,
                 failed_calls: row.failed,
-                coverage_pct,
+                coverage_pct: None,
                 estimated_schema_tokens,
                 recommendation: recommendation.to_string(),
                 confidence: tr(language, "gov.mcp.confidence").to_string(),
@@ -1393,8 +1581,8 @@ mod tests {
             .find(|item| item.server == "ghost-server")
             .expect("ghost server listed");
         assert_eq!(ghost.invoked_sessions, 0);
-        assert_eq!(ghost.loaded_sessions, Some(1));
-        assert_eq!(ghost.coverage_pct, Some(0.0));
+        assert_eq!(ghost.loaded_sessions, None);
+        assert_eq!(ghost.coverage_pct, None);
         assert_eq!(ghost.estimated_schema_tokens, Some(1_500));
         assert!(ghost.recommendation.contains("never invoked"));
 
@@ -1404,7 +1592,94 @@ mod tests {
             .find(|item| item.server == "github")
             .expect("github server listed");
         assert_eq!(github.invoked_sessions, 1);
-        assert_eq!(github.coverage_pct, Some(100.0));
+        assert_eq!(github.loaded_sessions, None);
+        assert_eq!(github.coverage_pct, None);
+    }
+
+    #[test]
+    fn toml_mcp_discovery_preserves_quoted_dotted_server_names() {
+        let dir = std::env::temp_dir().join(format!("agenttrace-mcp-toml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[mcp_servers.github]\n[mcp_servers.\"team.tools\"]\n[mcp_servers.'corp.search'.env]\n",
+        )
+        .expect("write toml");
+        let found = discover_configured_mcp_servers_from(&[path]);
+        assert!(found.contains("github"));
+        assert!(found.contains("team.tools"));
+        assert!(found.contains("corp.search"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_model_audit_splits_providers_accounts_remainder_and_reprices_per_model() {
+        let mut mixed = session("mixed-session");
+        mixed.metrics.source_tool = "claude_code".to_string();
+        mixed.metrics.model_used = "claude-opus-5-5".to_string();
+        mixed.metrics.provider = "anthropic".to_string();
+        mixed.metrics.tokens_cache_w = 2_000_000;
+        mixed.metrics.tokens_cache_w_1h = 1_000_000;
+        mixed.metrics.tokens_input = 0;
+        mixed.metrics.tokens_output = 0;
+        let opus_rate = pricing::lookup_price("claude-opus-5-5");
+        let haiku_rate = pricing::lookup_price("claude-haiku-5-5");
+        let opus_cost = round4(opus_rate.cache_write_cost(1_000_000, 1_000_000));
+        let haiku_cost = round4(haiku_rate.cache_write_cost(1_000_000, 0));
+        mixed.metrics.cost_estimated = round4(opus_cost + haiku_cost);
+        mixed.metrics.model_usage.insert(
+            "claude-opus-5-5".to_string(),
+            crate::ModelUsage {
+                cache_write: 1_000_000,
+                cache_write_1h: 1_000_000,
+                cost_estimated: opus_cost,
+                ..Default::default()
+            },
+        );
+        mixed.metrics.model_usage.insert(
+            "claude-haiku-5-5".to_string(),
+            crate::ModelUsage {
+                cache_write: 1_000_000,
+                cost_estimated: haiku_cost,
+                ..Default::default()
+            },
+        );
+        let sa = session_cost_audit(&mixed);
+        assert!(sa.rates_per_million_usd.is_none());
+        assert_eq!(sa.estimated_cost_usd, Some(mixed.metrics.cost_estimated));
+        assert_eq!(sa.pricing_status, "catalog_estimate");
+
+        // Adding unattributed tokens creates a remainder row and lowers pricing coverage.
+        mixed.metrics.tokens_input = 500;
+        let audit = cost_audit(&[mixed.clone()]);
+        assert_eq!(audit.by_provider_model.len(), 3);
+        assert_eq!(audit.pricing_coverage.unpriced_or_unknown_sessions, 1);
+        assert_eq!(audit.pricing_coverage.priced_sessions, 0);
+        let incomplete_sa = session_cost_audit(&mixed);
+        assert!(incomplete_sa.estimated_cost_usd.is_none());
+        assert_eq!(incomplete_sa.pricing_status, "aggregate_estimate");
+
+        // Secret exposure recommendation must never echo prompt-derived session.name.
+        let mut leaky = session("my prompt with ghp_secret123");
+        leaky
+            .diagnostics
+            .secret_findings
+            .push(crate::SecretFinding {
+                kind: "github_pat".to_string(),
+                surface: "user".to_string(),
+                count: 1,
+            });
+        let recs = recommendations(&[leaky]);
+        let sec = recs
+            .iter()
+            .find(|r| r.id == "secret-exposure")
+            .expect("secret recommendation");
+        assert!(sec
+            .evidence
+            .iter()
+            .all(|e| !e.contains("ghp_secret123") && !e.starts_with("session=")));
     }
 
     #[test]

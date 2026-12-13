@@ -774,17 +774,41 @@ pub fn loop_waste_percent(loop_cost: f64, total_cost: f64) -> f64 {
     loop_cost.clamp(0.0, total_cost) / total_cost * 100.0
 }
 
+/// Shared tool-result error classification used by metrics and loop/file diagnostics.
+pub(crate) fn tool_result_is_error(event: &Event) -> bool {
+    if event.is_error {
+        return true;
+    }
+    if event.content.is_empty() {
+        return false;
+    }
+    if let Ok(serde_json::Value::Object(obj)) =
+        serde_json::from_str::<serde_json::Value>(&event.content)
+    {
+        if obj.get("success") == Some(&serde_json::Value::Bool(false))
+            || obj
+                .get("error")
+                .is_some_and(|value| !matches!(value, serde_json::Value::Null))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn loop_cost(events: &[Event], metrics: &Metrics) -> LoopCost {
     let total_cost = metrics.cost_estimated;
     let failed_ids: BTreeSet<&str> = events
         .iter()
-        .filter(|event| event.role == "tool" && event.is_error && !event.tool_call_id.is_empty())
+        .filter(|event| {
+            event.role == "tool" && tool_result_is_error(event) && !event.tool_call_id.is_empty()
+        })
         .map(|event| event.tool_call_id.as_str())
         .collect();
 
     let mut last_name = "";
     let mut last_args = String::new();
-    let mut last_failed = false;
+    let mut last_surface = String::new();
     let mut consecutive = 0usize;
     let mut max_consecutive = 0usize;
     let mut max_tool = String::new();
@@ -810,13 +834,17 @@ fn loop_cost(events: &[Event], metrics: &Metrics) -> LoopCost {
 
     for call in events.iter().flat_map(|event| &event.tool_calls) {
         let norm_args = normalize_tool_args(&call.args);
+        let surface = extract_tool_call_files(&call.args)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let failed = !call.id.is_empty() && failed_ids.contains(call.id.as_str());
-        // Consecutive calls to the same tool only form a loop when arguments repeat,
-        // or the calls are failing, or the tool is not a benign multi-file read/search.
+        // Require repeated args or shared target on failed retries so unrelated failed calls
+        // on distinct files (e.g., Read a.rs -> Read b.rs -> Read c.rs) don't merge into a loop.
+        let same_target = !surface.is_empty() && surface == last_surface;
         let same_loop = call.name == last_name
             && (norm_args == last_args
-                || failed
-                || last_failed
+                || (failed && same_target)
                 || (!is_benign_exploration_tool(&call.name) && norm_args.is_empty()));
         if same_loop {
             consecutive += 1;
@@ -836,7 +864,7 @@ fn loop_cost(events: &[Event], metrics: &Metrics) -> LoopCost {
             last_name = &call.name;
         }
         last_args = norm_args;
-        last_failed = failed;
+        last_surface = surface;
     }
     close_run(
         consecutive,
@@ -946,12 +974,19 @@ fn matching_junk_dir(path: &str) -> Option<&'static str> {
     })
 }
 
-fn short_file_label(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 {
-        path.to_string()
-    } else {
-        parts[parts.len() - 2..].join("/")
+/// Produces an opaque redacted file reference (`file#<8-hex>` + safe extension) so
+/// private filenames or path arguments are never persisted in diagnostics or reports.
+fn redacted_file_ref(path: &str) -> String {
+    let short_hash = format!("{:08x}", hash(path));
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|base| base.rsplit_once('.'))
+        .map(|(_, e)| e)
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!("file#{short_hash} (.{ext})"),
+        None => format!("file#{short_hash}"),
     }
 }
 
@@ -962,29 +997,54 @@ fn file_inefficiencies(events: &[Event]) -> Vec<FileInefficiency> {
     let mut junk_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut read_before: BTreeSet<String> = BTreeSet::new();
     let mut edited_without_read: BTreeSet<String> = BTreeSet::new();
+    let mut pending_reads: HashMap<&str, Vec<String>> = HashMap::new();
+    let has_tool_results = events.iter().any(|e| e.role == "tool");
 
-    for call in events.iter().flat_map(|event| &event.tool_calls) {
-        let files = extract_tool_call_files(&call.args);
-        if files.is_empty() {
-            continue;
-        }
-        let is_read = is_read_file_tool(&call.name);
-        let is_edit = is_edit_file_tool(&call.name);
-        let is_write = is_write_or_edit_tool(&call.name);
-        for file in files {
-            if let Some(junk) = matching_junk_dir(&file) {
-                if is_read || is_benign_exploration_tool(&call.name) {
-                    *junk_counts.entry(junk).or_insert(0) += 1;
+    for event in events {
+        if event.role == "tool" {
+            if !event.tool_call_id.is_empty() {
+                if let Some(files) = pending_reads.remove(event.tool_call_id.as_str()) {
+                    // 仅成功的读取结果才计入 read_before，失败读取不抑制 edit_without_read 告警
+                    if !tool_result_is_error(event) {
+                        for file in files {
+                            read_before.insert(file);
+                        }
+                    }
                 }
             }
-            if is_read {
-                *read_counts.entry(file.clone()).or_insert(0) += 1;
-                read_before.insert(file);
-            } else if is_write {
-                if is_edit && !read_before.contains(&file) {
-                    edited_without_read.insert(file.clone());
+            continue;
+        }
+        for call in &event.tool_calls {
+            let files = extract_tool_call_files(&call.args);
+            if files.is_empty() {
+                continue;
+            }
+            let is_read = is_read_file_tool(&call.name);
+            let is_edit = is_edit_file_tool(&call.name);
+            let is_write = is_write_or_edit_tool(&call.name);
+            let mut deferred_read_files = Vec::new();
+            for file in files {
+                if let Some(junk) = matching_junk_dir(&file) {
+                    if is_read || is_benign_exploration_tool(&call.name) {
+                        *junk_counts.entry(junk).or_insert(0) += 1;
+                    }
                 }
-                *edit_counts.entry(file).or_insert(0) += 1;
+                if is_read {
+                    *read_counts.entry(file.clone()).or_insert(0) += 1;
+                    if has_tool_results && !call.id.is_empty() {
+                        deferred_read_files.push(file);
+                    } else {
+                        read_before.insert(file);
+                    }
+                } else if is_write {
+                    if is_edit && !read_before.contains(&file) {
+                        edited_without_read.insert(file.clone());
+                    }
+                    *edit_counts.entry(file).or_insert(0) += 1;
+                }
+            }
+            if !deferred_read_files.is_empty() {
+                pending_reads.insert(call.id.as_str(), deferred_read_files);
             }
         }
     }
@@ -992,7 +1052,7 @@ fn file_inefficiencies(events: &[Event]) -> Vec<FileInefficiency> {
     let mut out = Vec::new();
     for (file, count) in read_counts {
         if count >= 5 {
-            let target = short_file_label(&file);
+            let target = redacted_file_ref(&file);
             let severity = if count >= 10 { "high" } else { "medium" };
             let i18n = Message::new("msg.file_inefficiency.duplicate_read")
                 .arg("target", &target)
@@ -1025,7 +1085,7 @@ fn file_inefficiencies(events: &[Event]) -> Vec<FileInefficiency> {
     }
     for (file, count) in edit_counts {
         if count >= 4 {
-            let target = short_file_label(&file);
+            let target = redacted_file_ref(&file);
             let severity = if count >= 8 { "high" } else { "medium" };
             let i18n = Message::new("msg.file_inefficiency.edit_churn")
                 .arg("target", &target)
@@ -1067,7 +1127,9 @@ fn file_inefficiencies(events: &[Event]) -> Vec<FileInefficiency> {
 fn alternating_loops(events: &[Event]) -> Vec<AlternatingLoop> {
     let failed_ids: BTreeSet<&str> = events
         .iter()
-        .filter(|event| event.role == "tool" && event.is_error && !event.tool_call_id.is_empty())
+        .filter(|event| {
+            event.role == "tool" && tool_result_is_error(event) && !event.tool_call_id.is_empty()
+        })
         .map(|event| event.tool_call_id.as_str())
         .collect();
     let seq: Vec<(&str, bool, String)> = events
@@ -1131,7 +1193,8 @@ fn alternating_loops(events: &[Event]) -> Vec<AlternatingLoop> {
                     i18n,
                 });
             }
-            i = end;
+            // 若以奇数尾项结束，则保留尾项作为下一段交替循环（如 A B ... A C A C A C）的起点
+            i = if len % 2 == 1 { end - 1 } else { end };
         } else {
             i += 1;
         }
@@ -1300,7 +1363,11 @@ fn tool_latencies(events: &[Event]) -> Vec<ToolLatency> {
 }
 
 fn context_utilization(events: &[Event], metrics: &Metrics) -> ContextUtilization {
-    let total = crate::pricing::context_window_for(&metrics.model_used).max(1);
+    let total = if metrics.peak_context_limit > 0 {
+        metrics.peak_context_limit
+    } else {
+        crate::pricing::context_window_for(&metrics.model_used).max(1)
+    };
     let unique_tools = events
         .iter()
         .flat_map(|event| &event.tool_calls)
@@ -1873,18 +1940,24 @@ mod tests {
             .alternating_loops
             .iter()
             .any(|c| c.tool_a == "Edit" && c.tool_b == "Bash" && c.cycles == 6));
-        assert!(diag
-            .file_inefficiencies
-            .iter()
-            .any(|f| f.kind == "duplicate_read" && f.target == "src/lib.rs" && f.count == 5));
+        assert!(diag.file_inefficiencies.iter().any(|f| {
+            f.kind == "duplicate_read"
+                && f.target.starts_with("file#")
+                && f.target.ends_with("(.rs)")
+                && !f.target.contains("lib.rs")
+                && !f.detail.contains("lib.rs")
+                && f.count == 5
+        }));
         assert!(diag
             .file_inefficiencies
             .iter()
             .any(|f| f.kind == "junk_dir_read" && f.target == "node_modules" && f.count == 3));
-        assert!(diag
-            .file_inefficiencies
-            .iter()
-            .any(|f| f.kind == "edit_churn" && f.target == "src/app.rs" && f.count == 6));
+        assert!(diag.file_inefficiencies.iter().any(|f| {
+            f.kind == "edit_churn"
+                && f.target.starts_with("file#")
+                && !f.target.contains("app.rs")
+                && f.count == 6
+        }));
         // Measured peak prompt tokens on 1M window -> 25% utilization, "good" (not critical!).
         assert_eq!(diag.context_utilization.measurement, "measured_peak_tokens");
         assert_eq!(diag.context_utilization.estimated_total, 1_000_000);

@@ -102,13 +102,7 @@ pub(crate) fn scan_risk_signals(events: &[Event]) -> Vec<RiskSignal> {
 }
 
 fn is_destructive_shell(args: &str) -> bool {
-    let rm_rf = (args.contains("rm -rf ")
-        || args.contains("rm -fr ")
-        || args.contains("rm -r -f ")
-        || args.contains("rm --recursive --force"))
-        && !args.contains("rm -rf /tmp/")
-        && !args.contains("rm -rf target")
-        && !args.contains("rm -rf node_modules");
+    let rm_rf = has_destructive_rm_rf(args);
     let git_force = args.contains("git push --force")
         || args.contains("git push -f ")
         || args.ends_with("git push -f")
@@ -118,6 +112,81 @@ fn is_destructive_shell(args: &str) -> bool {
     let perms = args.contains("chmod 777") || args.contains("chmod -r 777");
     let sql_drop = args.contains("drop table ") || args.contains("drop database ");
     rm_rf || git_force || perms || sql_drop
+}
+
+/// Checks each shell command segment independently so an exempt cleanup
+/// (`rm -rf /tmp/foo`) cannot mask a destructive removal in the same tool call.
+fn has_destructive_rm_rf(args: &str) -> bool {
+    for segment in split_shell_segments(args) {
+        let tokens: Vec<&str> = segment
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '}' | ','))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let Some(rm_pos) = tokens.iter().position(|&t| t == "rm") else {
+            continue;
+        };
+        let rest = &tokens[rm_pos + 1..];
+        let mut has_r = false;
+        let mut has_f = false;
+        let mut targets = Vec::new();
+        for &tok in rest {
+            if tok.starts_with("--") {
+                if tok == "--recursive" {
+                    has_r = true;
+                } else if tok == "--force" {
+                    has_f = true;
+                }
+            } else if tok.starts_with('-') && tok.len() > 1 {
+                if tok.contains('r') {
+                    has_r = true;
+                }
+                if tok.contains('f') {
+                    has_f = true;
+                }
+            } else {
+                targets.push(tok);
+            }
+        }
+        if has_r && has_f {
+            let all_exempt = !targets.is_empty()
+                && targets.iter().all(|t| {
+                    t.starts_with("/tmp/")
+                        || *t == "target"
+                        || t.starts_with("target/")
+                        || *t == "node_modules"
+                        || t.starts_with("node_modules/")
+                });
+            if !all_exempt {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_shell_segments(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = args.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = match bytes[i] {
+            b';' | b'\n' => 1,
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => 2,
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => 2,
+            b'|' => 1,
+            _ => 0,
+        };
+        if sep_len > 0 {
+            out.push(&args[start..i]);
+            i += sep_len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&args[start..]);
+    out
 }
 
 fn is_pipe_to_shell(args: &str) -> bool {
@@ -147,8 +216,8 @@ fn is_credential_path_access(_tool_name: &str, args: &str) -> bool {
     if SENSITIVE_PATHS.iter().any(|needle| args.contains(needle)) {
         return true;
     }
-    // Match `.env` files while avoiding `.env.example`, `.env.sample`, `.env.template`
-    if let Some(idx) = args.find(".env") {
+    // Match every `.env` occurrence while skipping `.env.example`/`.sample`/`.template`/`.schema`.
+    for (idx, _) in args.match_indices(".env") {
         let before = args[..idx].bytes().next_back();
         let after = &args[idx + 4..];
         let boundary_before =
@@ -255,7 +324,10 @@ fn scan_text(
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | ','))
                 .unwrap_or(rest.len());
             let uri_body = &rest[..end];
-            if let Some((creds, host)) = uri_body.split_once('@') {
+            // Only inspect the URI authority (before path/query/fragment) so `@` in query params
+            // like `?owner=a@example.test` is never mistaken for embedded credentials.
+            let authority = uri_body.split(['/', '?', '#']).next().unwrap_or(uri_body);
+            if let Some((creds, host)) = authority.split_once('@') {
                 if !host.is_empty() {
                     if let Some((_, password)) = creds.split_once(':') {
                         if password.len() >= 6 && !looks_like_placeholder(password) {
@@ -414,5 +486,48 @@ mod tests {
         assert!(risks
             .iter()
             .any(|r| r.kind == "credential_path_access" && r.count == 2));
+    }
+
+    #[test]
+    fn handles_multi_segment_rm_multi_env_and_query_at_in_db_uri() {
+        let events = vec![
+            Event {
+                role: "user".to_string(),
+                content: "check postgres://localhost:5432/db?owner=alice@example.test".to_string(),
+                ..Event::default()
+            },
+            Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "1".to_string(),
+                        name: "Bash".to_string(),
+                        args: r#"{"command":"rm -rf /tmp/scratch && rm -rf ./src"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "2".to_string(),
+                        name: "Bash".to_string(),
+                        args: r#"{"command":"rm -rf /tmp/only-temp"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "3".to_string(),
+                        name: "Bash".to_string(),
+                        args: r#"{"command":"diff .env.example .env"}"#.to_string(),
+                    },
+                ],
+                ..Event::default()
+            },
+        ];
+        // Query-string `@` must not be flagged as embedded DB credentials.
+        assert!(scan_secret_findings(&events).is_empty());
+        let risks = scan_risk_signals(&events);
+        // Mixed exempt + non-exempt rm is flagged once; temp-only rm is ignored.
+        assert!(risks
+            .iter()
+            .any(|r| r.kind == "destructive_command" && r.count == 1));
+        // `.env` after `.env.example` must still be detected.
+        assert!(risks
+            .iter()
+            .any(|r| r.kind == "credential_path_access" && r.count == 1));
     }
 }

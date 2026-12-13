@@ -106,9 +106,13 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
 
     let loop_cost = session.diagnostics.loop_cost.total_loop_cost;
     let loop_percent = loop_waste_percent(loop_cost, session.metrics.cost_estimated);
+    // Avoid double-counting overlapping cache-bust / loop / bloat estimates above session cost.
     let mut total_wasted = cache.wasted_cost + loop_cost;
     if bloat.bloat_score > 50 {
         total_wasted += session.metrics.cost_estimated * 0.05;
+    }
+    if session.metrics.cost_estimated.is_finite() && session.metrics.cost_estimated > 0.0 {
+        total_wasted = total_wasted.min(session.metrics.cost_estimated);
     }
     total_wasted = round4(total_wasted);
 
@@ -205,18 +209,32 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
                 .arg("cycles", cycle.cycles),
         );
     }
-    for item in file_inefficiencies.iter().take(2) {
-        let key = match item.kind.as_str() {
-            "duplicate_read" => "waste.msg.duplicate_read",
-            "junk_dir_read" => "waste.msg.junk_dir_read",
-            "edit_churn" => "waste.msg.edit_churn",
-            _ => continue,
-        };
-        top_actions.push(
-            Message::new(key)
-                .arg("target", &item.target)
-                .arg("count", item.count),
-        );
+    for action in file_inefficiencies
+        .iter()
+        .filter_map(|item| match item.kind.as_str() {
+            "duplicate_read" => Some(
+                Message::new("waste.msg.duplicate_read")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "junk_dir_read" => Some(
+                Message::new("waste.msg.junk_dir_read")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "edit_churn" => Some(
+                Message::new("waste.msg.edit_churn")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "edit_without_read" => {
+                Some(Message::new("waste.msg.edit_without_read").arg("count", item.count))
+            }
+            _ => None,
+        })
+        .take(2)
+    {
+        top_actions.push(action);
     }
     let secret_count: usize = secret_findings.iter().map(|f| f.count).sum();
     if secret_count > 0 {
@@ -252,9 +270,9 @@ pub fn render_waste_report_with_language(session: &Session, language: ReportLang
 
 pub fn render_waste_json_with_language(session: &Session, language: ReportLanguage) -> String {
     let report = compute_waste_report(session);
+    // Deliberately omit prompt-derived `session.name` so sensitive user prompt text never leaks.
     let payload = serde_json::json!({
         "version": VERSION,
-        "session": session.name,
         "waste_score": report.waste_score,
         "waste_level": report.waste_level,
         "total_wasted_usd": report.total_wasted,
@@ -307,7 +325,9 @@ fn analyze_cache_efficiency(metrics: &Metrics) -> CacheEfficiency {
     } else {
         0.0
     };
-    let wasted_cost = round4(uncached_waste + metrics.cache_bust_cost.max(0.0));
+    // Keep idle cache-bust estimates in `cache_bust_cost` separately from uncached-input waste
+    // so they are not double-counted when combined with loop waste in `total_wasted_usd`.
+    let wasted_cost = round4(uncached_waste);
     let rating = if hit_rate >= 80.0 {
         "excellent"
     } else if hit_rate >= 40.0 {

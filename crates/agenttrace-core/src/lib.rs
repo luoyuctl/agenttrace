@@ -336,6 +336,9 @@ pub struct Metrics {
     /// Peak single-turn prompt tokens (`input + cache_write + cache_read`) measured from usage records.
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub peak_prompt_tokens: i64,
+    /// Context window of the model active during the peak-utilization turn (0 = derive from `model_used`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub peak_context_limit: usize,
     /// Number of 5m cache-write spikes (>=10k tokens) that occurred after an idle gap >5 minutes.
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub cache_bust_events: usize,
@@ -712,6 +715,7 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
     let mut last_ts: Option<i64> = None;
     let mut prev_usage_ts: Option<i64> = None;
     let mut total_event_cost = 0.0;
+    let mut peak_util_ratio: f64 = 0.0;
     // (latest timestamp seen before the record, tokens, cost) per usage record.
     let mut pending_points: Vec<(Option<i64>, i64, f64)> = Vec::new();
     for event in events {
@@ -731,6 +735,7 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
             }
         }
 
+        let explicit_ts = parse_ts(&event.timestamp).map(|ts| ts.timestamp());
         if let Some(ts) = parse_ts(&event.timestamp) {
             metrics.timestamps.push(ts);
             last_ts = Some(ts.timestamp());
@@ -762,22 +767,32 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
                         event_price.cost_with_1h(input, output, cache_w, cache_w_1h, cache_r);
                     total_event_cost += event_cost;
 
+                    // Track the highest single-turn context utilization using THAT turn's model window,
+                    // so a smaller-window turn isn't masked when a larger-window model dominates spend.
                     let turn_prompt = input + cache_w + cache_r;
-                    if turn_prompt > metrics.peak_prompt_tokens {
-                        metrics.peak_prompt_tokens = turn_prompt;
+                    if turn_prompt > 0 {
+                        let turn_limit = pricing::context_window_for(event_model).max(1);
+                        let turn_ratio = turn_prompt as f64 / turn_limit as f64;
+                        if turn_ratio > peak_util_ratio
+                            || ((turn_ratio - peak_util_ratio).abs() < 1e-9
+                                && turn_prompt > metrics.peak_prompt_tokens)
+                        {
+                            peak_util_ratio = turn_ratio;
+                            metrics.peak_prompt_tokens = turn_prompt;
+                            metrics.peak_context_limit = turn_limit;
+                        }
                     }
 
-                    // 5m prompt cache expires after 300s idle; flag substantial rewrites.
+                    // 5m prompt cache expires after 300s idle; require explicit timestamps on
+                    // consecutive usage records so inherited timeline timestamps never fabricate gaps.
                     let cache_w_5m = (cache_w - cache_w_1h.clamp(0, cache_w.max(0))).max(0);
-                    if let (Some(prev), Some(cur)) = (prev_usage_ts, last_ts) {
+                    if let (Some(prev), Some(cur)) = (prev_usage_ts, explicit_ts) {
                         if cur - prev > 300 && cache_w_5m >= 10_000 {
                             metrics.cache_bust_events += 1;
                             metrics.cache_bust_cost += event_price.cache_write_cost(cache_w_5m, 0);
                         }
                     }
-                    if last_ts.is_some() {
-                        prev_usage_ts = last_ts;
-                    }
+                    prev_usage_ts = explicit_ts;
 
                     let model_entry = metrics
                         .model_usage
@@ -845,18 +860,7 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
             }
             "tool" => {
                 metrics.tool_results += 1;
-                let mut is_error = event.is_error;
-                if !is_error && !event.content.is_empty() {
-                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&event.content) {
-                        if obj.get("success") == Some(&Value::Bool(false))
-                            || obj
-                                .get("error")
-                                .is_some_and(|value| !matches!(value, Value::Null))
-                        {
-                            is_error = true;
-                        }
-                    }
-                }
+                let is_error = diagnostics::tool_result_is_error(event);
                 if is_error {
                     metrics.tool_calls_fail += 1;
                 } else {
@@ -906,18 +910,9 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
     if metrics.tool_calls_ok > max_ok {
         metrics.tool_calls_ok = max_ok;
     }
-    for usage in metrics.model_usage.values_mut() {
-        usage.cost_estimated = round4(usage.cost_estimated);
-    }
     metrics.cache_bust_cost = round4(metrics.cache_bust_cost);
-    if metrics.provider.is_empty() {
-        if let Some(provider) = pricing::extract_explicit_provider(&metrics.model_used) {
-            metrics.provider = provider;
-        }
-    }
     if has_meta_usage {
-        // When a session spans multiple models, keep the highest-spend model as primary
-        // while preserving exact per-event cost and per-model breakdown.
+        // Select dominant model using unrounded per-model spend before rounding rollups.
         if metrics.model_usage.len() > 1 {
             if let Some((dominant, _)) = metrics
                 .model_usage
@@ -940,6 +935,19 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
             metrics.provenance.cost = "calculated_per_event_tokens".to_string();
             metrics.provenance.pricing_match_status = "mixed_models".to_string();
         } else {
+            // For a single priced usage model, align `model_used` and provenance with that model
+            // rather than an earlier zero-usage model header.
+            if let Some(sole_model) = metrics
+                .model_usage
+                .keys()
+                .next()
+                .filter(|m| !matches!(m.as_str(), "" | "default" | "unknown" | "<synthetic>"))
+                .cloned()
+            {
+                metrics.model_used = sole_model;
+                metrics.provenance.pricing_source =
+                    pricing::pricing_source_for(&metrics.model_used);
+            }
             metrics.provenance.cost = "calculated_from_tokens".to_string();
             metrics.provenance.pricing_match_status =
                 pricing::pricing_match_status(&metrics.model_used).to_string();
@@ -956,6 +964,14 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
         metrics.provenance.cost = "calculated_from_tokens".to_string();
         metrics.provenance.pricing_match_status =
             pricing::pricing_match_status(&metrics.model_used).to_string();
+    }
+    for usage in metrics.model_usage.values_mut() {
+        usage.cost_estimated = round4(usage.cost_estimated);
+    }
+    if metrics.provider.is_empty() {
+        if let Some(provider) = pricing::extract_explicit_provider(&metrics.model_used) {
+            metrics.provider = provider;
+        }
     }
     metrics
 }

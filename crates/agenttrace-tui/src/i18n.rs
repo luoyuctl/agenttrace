@@ -216,3 +216,22 @@ pub(super) fn localized_step_status(value: &str, language: Language) -> String {
     }
     .to_string()
 }
+
+pub(super) fn file_inefficiency_kind_label(kind: &str, language: Language) -> &'static str {
+    match kind {
+        "duplicate_read" => pick(language, "tui.ui.ineff_duplicate_read"),
+        "junk_dir_read" => pick(language, "tui.ui.ineff_junk_dir_read"),
+        "edit_churn" => pick(language, "tui.ui.ineff_edit_churn"),
+        "edit_without_read" => pick(language, "tui.ui.ineff_edit_without_read"),
+        _ => pick(language, "tui.ui.file_inefficiencies"),
+    }
+}
+
+pub(super) fn risk_signal_kind_label(kind: &str, language: Language) -> &'static str {
+    match kind {
+        "destructive_command" => pick(language, "tui.ui.risk_destructive_command"),
+        "remote_script_exec" => pick(language, "tui.ui.risk_remote_script_exec"),
+        "credential_path_access" => pick(language, "tui.ui.risk_credential_path_access"),
+        _ => pick(language, "tui.ui.security_alerts"),
+    }
+}

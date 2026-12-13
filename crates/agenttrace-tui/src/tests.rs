@@ -2077,6 +2077,13 @@ fn refactored_views_surface_sota_telemetry_safely_in_en_and_zh() {
                 if w >= 120 && view == ExplorerView::Cost {
                     assert!(rendered.contains("claude-haiku-4-5"), "{rendered}");
                 }
+                if w >= 120 && view == ExplorerView::Projects {
+                    assert!(rendered.contains("claude-haiku-4-5"), "{rendered}");
+                }
+                if w >= 120 && view == ExplorerView::Tools && lang == Language::Zh {
+                    assert!(!rendered.contains("duplicate_read"), "{rendered}");
+                    assert!(!rendered.contains("destructive_command"), "{rendered}");
+                }
             }
 
             // Detail tabs
@@ -2092,6 +2099,10 @@ fn refactored_views_surface_sota_telemetry_safely_in_en_and_zh() {
                 terminal
                     .draw(|frame| render_explorer(frame, &mut app))
                     .unwrap();
+                if lang == Language::Zh && section == DetailSection::Files {
+                    let files_screen = format!("{:?}", terminal.backend().buffer());
+                    assert!(!files_screen.contains("duplicate_read"), "{files_screen}");
+                }
             }
 
             // Compare view side-by-side table
@@ -2105,6 +2116,7 @@ fn refactored_views_surface_sota_telemetry_safely_in_en_and_zh() {
             .unwrap();
             app.explorer_selected = 1;
             app.compare_open = true;
+            app.scroll = 0;
             terminal
                 .draw(|frame| render_explorer(frame, &mut app))
                 .unwrap();
@@ -2133,4 +2145,59 @@ fn refactored_views_surface_sota_telemetry_safely_in_en_and_zh() {
             app.explorer_overlay = ExplorerOverlay::None;
         }
     }
+
+    // Compact 80x18 compare view with active filter keeps session names visible and scrolls.
+    app.language = Language::En;
+    app.query = "run".to_string();
+    app.refresh_filtered();
+    app.explorer_view = ExplorerView::All;
+    app.compare_anchor = None;
+    app.explorer_selected = 0;
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(' '),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    app.explorer_selected = 1;
+    app.compare_open = true;
+    app.scroll = 0;
+    let mut small = Terminal::new(TestBackend::new(80, 18)).unwrap();
+    small
+        .draw(|frame| render_explorer(frame, &mut app))
+        .unwrap();
+    let top_cmp = format!("{:?}", small.backend().buffer());
+    assert!(top_cmp.contains("mixed-run"), "{top_cmp}");
+    assert!(top_cmp.contains("baseline-run"), "{top_cmp}");
+    app.scroll = 8;
+    small
+        .draw(|frame| render_explorer(frame, &mut app))
+        .unwrap();
+    let bottom_cmp = format!("{:?}", small.backend().buffer());
+    assert!(bottom_cmp.contains("Positive numbers"), "{bottom_cmp}");
+
+    // Risk-only sessions (zero secrets) must show the alerts badge rather than claiming secrets.
+    let mut risk_only = session(
+        "risk-only",
+        "claude_code",
+        "claude-sonnet-4",
+        70,
+        0.2,
+        "Bash",
+    );
+    risk_only
+        .diagnostics
+        .risk_signals
+        .push(agenttrace_core::RiskSignal {
+            kind: "destructive_command".to_string(),
+            tool_name: "Bash".to_string(),
+            severity: "high".to_string(),
+            count: 1,
+        });
+    let mut risk_app = App::new(vec![risk_only], "test", None);
+    let mut wide = Terminal::new(TestBackend::new(150, 30)).unwrap();
+    wide.draw(|frame| render_explorer(frame, &mut risk_app))
+        .unwrap();
+    let header_buf = format!("{:?}", wide.backend().buffer());
+    assert!(header_buf.contains("1 alerts"), "{header_buf}");
+    assert!(!header_buf.contains("1 secrets"), "{header_buf}");
 }

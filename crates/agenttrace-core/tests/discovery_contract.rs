@@ -1679,15 +1679,18 @@ fn with_session_cache(cache: &std::path::Path, f: impl FnOnce()) {
 fn with_home_and_cache(home: &std::path::Path, cache: &std::path::Path, f: impl FnOnce()) {
     let _guard = env_lock().lock().expect("env lock");
     let previous_home = std::env::var_os("HOME");
+    let previous_claude_config = std::env::var_os("CLAUDE_CONFIG_DIR");
     let previous_xdg_config = std::env::var_os("XDG_CONFIG_HOME");
     let previous_xdg_cache = std::env::var_os("XDG_CACHE_HOME");
     let previous_session_cache = std::env::var_os("AGENTTRACE_SESSION_CACHE_DIR");
     std::env::set_var("HOME", home);
+    std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
     std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
     std::env::set_var("AGENTTRACE_SESSION_CACHE_DIR", cache);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     restore_env("HOME", previous_home);
+    restore_env("CLAUDE_CONFIG_DIR", previous_claude_config);
     restore_env("XDG_CONFIG_HOME", previous_xdg_config);
     restore_env("XDG_CACHE_HOME", previous_xdg_cache);
     restore_env("AGENTTRACE_SESSION_CACHE_DIR", previous_session_cache);
@@ -1789,12 +1792,16 @@ fn rust_claude_code_1h_cache_mixed_model_and_cache_bust() {
 
     let session = parse_file(&path).expect("parse mixed session");
     let m = &session.metrics;
-    // Opus 5.5 1h cache write = $8.00/M; Haiku 5.5 5m cache write = $0.125/M -> total $8.125.
+    let opus_rate = agenttrace_core::lookup_price("claude-opus-5-5");
+    let haiku_rate = agenttrace_core::lookup_price("claude-haiku-5-5");
+    let expected_opus = opus_rate.cache_write_cost(1_000_000, 1_000_000);
+    let expected_haiku = haiku_rate.cache_write_cost(1_000_000, 0);
+    let expected_total = agenttrace_core::round4(expected_opus + expected_haiku);
     assert_eq!(m.tokens_cache_w, 2_000_000);
     assert_eq!(m.tokens_cache_w_1h, 1_000_000);
     assert!(
-        (m.cost_estimated - 8.125).abs() < 1e-4,
-        "cost={}",
+        (m.cost_estimated - expected_total).abs() < 1e-4,
+        "cost={} expected={expected_total}",
         m.cost_estimated
     );
     assert_eq!(m.model_used, "claude-opus-5-5");
@@ -1802,7 +1809,11 @@ fn rust_claude_code_1h_cache_mixed_model_and_cache_bust() {
     assert_eq!(m.provenance.pricing_match_status, "mixed_models");
     // Turn 2 happened 7 minutes (>5m) after turn 1 with 1M 5m-TTL cache write -> 1 cache bust.
     assert_eq!(m.cache_bust_events, 1);
-    assert!((m.cache_bust_cost - 0.125).abs() < 1e-4);
+    assert!((m.cache_bust_cost - agenttrace_core::round4(expected_haiku)).abs() < 1e-4);
+
+    let session_audit = agenttrace_core::session_cost_audit(&session);
+    assert_eq!(session_audit.estimated_cost_usd, Some(m.cost_estimated));
+    assert!(session_audit.rates_per_million_usd.is_none());
 
     let audit = agenttrace_core::cost_audit(&[session]);
     assert_eq!(audit.by_provider_model.len(), 2);
@@ -1841,7 +1852,7 @@ fn rust_codex_0145_cache_write_input_tokens_parsed() {
     .expect("write codex rollout");
 
     let session = parse_file(&path).expect("parse codex rollout");
-    assert_eq!(session.metrics.tokens_input, 600);
+    assert_eq!(session.metrics.tokens_input, 400);
     assert_eq!(session.metrics.tokens_cache_r, 400);
     assert_eq!(session.metrics.tokens_cache_w, 200);
     assert_eq!(session.metrics.tokens_output, 50);
@@ -1890,4 +1901,52 @@ fn rust_parses_multibyte_utf8_jsonl_spanning_prefix_window_without_panicking() {
     assert_eq!(session.metrics.source_tool, "claude_code");
     assert_eq!(session.metrics.tokens_input, 10);
     assert_eq!(session.metrics.tokens_output, 20);
+}
+
+#[test]
+fn rust_top_level_json_scanner_handles_spaced_codex_pi_and_claude_explicit_model_override() {
+    // Codex rollout with whitespace around `:` in `"type" : "session_meta"` must still route to codex.
+    let codex_raw = concat!(
+        r#"{"type" : "session_meta", "timestamp":"2026-06-01T10:00:00Z", "payload":{"model":"gpt-5.4","cwd":"/work/repo"}}"#,
+        "\n",
+        r#"{"type" : "event_msg", "timestamp":"2026-06-01T10:00:02Z", "payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":20}}}}"#,
+        "\n",
+        r#"{"type" : "response_item", "timestamp":"2026-06-01T10:00:03Z", "payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}"#,
+        "\n"
+    );
+    let codex = agenttrace_core::parse_raw_session("codex-spaced", "rollout.jsonl", codex_raw)
+        .expect("parse spaced codex");
+    assert_eq!(codex.metrics.source_tool, "codex_cli");
+    assert_eq!(codex.metrics.tokens_input, 400);
+
+    // Claude Code streaming message: early chunk without explicit model inherits previous model,
+    // later chunk with explicit non-synthetic model replaces it.
+    let claude_raw = concat!(
+        r#"{"type":"assistant","timestamp":"2026-06-01T10:00:00Z","message":{"id":"m0","role":"assistant","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":5},"content":[{"type":"text","text":"hi"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","timestamp":"2026-06-01T10:00:01Z","message":{"id":"m1","role":"assistant","usage":{"input_tokens":100,"output_tokens":10},"content":[{"type":"text","text":"part1"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","timestamp":"2026-06-01T10:00:02Z","message":{"id":"m1","role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":40},"content":[{"type":"text","text":"part2"}]}}"#,
+        "\n"
+    );
+    let claude = agenttrace_core::parse_raw_session("claude-override", "s.jsonl", claude_raw)
+        .expect("parse claude override");
+    assert!(claude.metrics.model_usage.contains_key("claude-opus-4-6"));
+    assert_eq!(claude.metrics.model_usage["claude-opus-4-6"].output, 40);
+
+    // Nested mention of `"queue-operation"` inside message content must not drop the JSONL line.
+    let pi_raw = concat!(
+        r#"{"type":"session","version":3,"id":"pi-nested-1","timestamp":"2026-06-01T10:00:00Z","cwd":"/work/pi"}"#,
+        "\n",
+        r#"{"type":"message","timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Check \"type\":\"queue-operation\" handling"}]}}"#,
+        "\n",
+        r#"{"type":"message","timestamp":"2026-06-01T10:00:02Z","message":{"role":"assistant","model":"claude-sonnet-4-6","usage":{"input":100,"output":25},"content":[{"type":"text","text":"Checked."}]}}"#,
+        "\n"
+    );
+    let pi =
+        agenttrace_core::parse_raw_session("pi-nested", "/tmp/.pi/agent/sessions/s.jsonl", pi_raw)
+            .expect("parse pi nested text");
+    assert_eq!(pi.metrics.source_tool, "pi");
+    assert_eq!(pi.metrics.user_messages, 1);
+    assert_eq!(pi.metrics.tokens_input, 100);
 }

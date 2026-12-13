@@ -46,6 +46,7 @@ pub(super) struct VisibleTotals {
     tokens: i64,
     cost: f64,
     attention: usize,
+    secret_sessions: usize,
     security_alerts: usize,
 }
 
@@ -67,6 +68,10 @@ impl App {
             attention: visible
                 .iter()
                 .filter(|session| needs_attention(session))
+                .count(),
+            secret_sessions: visible
+                .iter()
+                .filter(|session| theme::session_secret_count(session) > 0)
                 .count(),
             security_alerts: visible
                 .iter()
@@ -894,65 +899,16 @@ fn render_compare(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
     };
 
-    let sections = Layout::vertical([
-        Constraint::Length(6),
-        Constraint::Min(10),
-        Constraint::Length(2),
-    ])
-    .split(inner);
-
-    let name_cap = (inner.width as usize).saturating_sub(28).max(16);
-    let header_lines = vec![
-        theme::section_heading(app.t("tui.compare_sessions"), inner.width),
-        Line::from(vec![
-            theme::pill("A", theme::ACCENT),
-            Span::raw(" "),
-            Span::styled(short(&left.name, name_cap), theme::style_bold()),
-            Span::styled(
-                format!(
-                    "  {} · {}",
-                    display_session_source(&left),
-                    short(&left.metrics.model_used, 24)
-                ),
-                theme::style_muted(),
-            ),
-        ]),
-        Line::from(vec![
-            theme::pill("B", theme::COST_HIGH),
-            Span::raw(" "),
-            Span::styled(short(&right.name, name_cap), theme::style_bold()),
-            Span::styled(
-                format!(
-                    "  {} · {}",
-                    display_session_source(&right),
-                    short(&right.metrics.model_used, 24)
-                ),
-                theme::style_muted(),
-            ),
-        ]),
-        Line::raw(""),
-        Line::from(vec![theme::dot_tag(verdict, verdict_color)]),
-    ];
-    frame.render_widget(Paragraph::new(header_lines), sections[0]);
-
-    let cache_row = {
-        let fmt_ratio = |r: Option<f64>| {
-            r.map(|v| format!("{:.0}%", v * 100.0))
-                .unwrap_or_else(|| "—".to_string())
-        };
-        let (delta_text, style) = match (cache_left, cache_right) {
-            (Some(a), Some(b)) => {
-                let diff = (b - a) * 100.0;
-                (format!("{diff:+.0}pp"), theme::delta_style(diff, false))
-            }
-            _ => ("—".to_string(), theme::style_muted()),
-        };
-        Row::new(vec![
-            Cell::from(app.t("tui.ui.cache_hit")).style(theme::style_subtle()),
-            Cell::from(fmt_ratio(cache_left)),
-            Cell::from(fmt_ratio(cache_right)),
-            Cell::from(delta_text).style(style),
-        ])
+    let fmt_ratio = |r: Option<f64>| {
+        r.map(|v| format!("{:.0}%", v * 100.0))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let (cache_delta_text, cache_delta_style) = match (cache_left, cache_right) {
+        (Some(a), Some(b)) => {
+            let diff = (b - a) * 100.0;
+            (format!("{diff:+.0}pp"), theme::delta_style(diff, false))
+        }
+        _ => ("—".to_string(), theme::style_muted()),
     };
 
     let fmt_signed_cost = |d: f64| {
@@ -983,82 +939,230 @@ fn render_compare(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
     };
 
-    let rows = vec![
-        Row::new(vec![
-            Cell::from(app.t("tui.health")).style(theme::style_subtle()),
-            Cell::from(left.health.to_string())
-                .style(Style::default().fg(health_color(left.health))),
-            Cell::from(right.health.to_string())
-                .style(Style::default().fg(health_color(right.health))),
-            Cell::from(format!("{health_delta:+}"))
-                .style(theme::delta_style(f64::from(health_delta), false)),
-        ]),
-        Row::new(vec![
-            Cell::from(app.t("tui.cost_4")).style(theme::style_subtle()),
-            Cell::from(format_compact_cost(left.metrics.cost_estimated)),
-            Cell::from(format_compact_cost(right.metrics.cost_estimated)),
-            Cell::from(fmt_signed_cost(cost_delta)).style(theme::delta_style(cost_delta, true)),
-        ]),
-        Row::new(vec![
-            Cell::from(app.t("tui.tokens_2")).style(theme::style_subtle()),
-            Cell::from(format_tokens(total_tokens(&left))),
-            Cell::from(format_tokens(total_tokens(&right))),
-            Cell::from(fmt_signed_tokens(token_delta))
-                .style(theme::delta_style(token_delta as f64, true)),
-        ]),
-        cache_row,
-        Row::new(vec![
-            Cell::from(app.t("tui.tool_failures_2")).style(theme::style_subtle()),
-            Cell::from(left.metrics.tool_calls_fail.to_string()),
-            Cell::from(right.metrics.tool_calls_fail.to_string()),
-            Cell::from(format!("{fail_delta:+}"))
-                .style(theme::delta_style(fail_delta as f64, true)),
-        ]),
-        Row::new(vec![
-            Cell::from(app.t("tui.time_2")).style(theme::style_subtle()),
-            Cell::from(format_duration(left.metrics.duration_sec)),
-            Cell::from(format_duration(right.metrics.duration_sec)),
-            Cell::from(fmt_signed_dur(duration_delta))
-                .style(theme::delta_style(duration_delta, true)),
-        ]),
-        Row::new(vec![
-            Cell::from(app.t("tui.context_2")).style(theme::style_subtle()),
-            Cell::from(format_context_pct(ctx_left)),
-            Cell::from(format_context_pct(ctx_right)),
-            Cell::from(format!("{ctx_delta:+.0}pp")).style(theme::delta_style(ctx_delta, true)),
-        ]),
-    ];
+    let name_cap = (inner.width as usize).saturating_sub(28).max(14);
+    let metric_w = if inner.width < 68 { 14 } else { 18 };
+    let val_w = if inner.width < 68 { 13 } else { 16 };
+    let compare_row = |label: &str,
+                       a_text: String,
+                       a_style: Style,
+                       b_text: String,
+                       b_style: Style,
+                       d_text: String,
+                       d_style: Style|
+     -> Line<'static> {
+        Line::from(vec![
+            Span::styled(pad_display_width(label, metric_w), theme::style_subtle()),
+            Span::raw("  "),
+            Span::styled(pad_display_width(&a_text, val_w), a_style),
+            Span::raw("  "),
+            Span::styled(pad_display_width(&b_text, val_w), b_style),
+            Span::raw("  "),
+            Span::styled(d_text, d_style),
+        ])
+    };
 
-    let header = Row::new(vec![
-        app.t("tui.ui.compare_metric"),
-        app.t("tui.ui.compare_baseline"),
-        app.t("tui.ui.compare_candidate"),
-        app.t("tui.ui.compare_delta"),
-    ])
-    .style(theme::style_accent_bold())
-    .bottom_margin(1);
-
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(18),
-            Constraint::Length(16),
-            Constraint::Length(16),
-            Constraint::Min(14),
-        ],
-    )
-    .header(header)
-    .column_spacing(2);
-    frame.render_widget(table, sections[1]);
-
-    frame.render_widget(
-        Paragraph::new(Line::styled(
+    let mut lines = vec![
+        theme::section_heading(app.t("tui.compare_sessions"), inner.width),
+        Line::from(vec![
+            theme::pill("A", theme::ACCENT),
+            Span::raw(" "),
+            Span::styled(short(&left.name, name_cap), theme::style_bold()),
+            Span::styled(
+                format!(
+                    "  {} · {}",
+                    display_session_source(&left),
+                    short(&left.metrics.model_used, 24)
+                ),
+                theme::style_muted(),
+            ),
+        ]),
+        Line::from(vec![
+            theme::pill("B", theme::COST_HIGH),
+            Span::raw(" "),
+            Span::styled(short(&right.name, name_cap), theme::style_bold()),
+            Span::styled(
+                format!(
+                    "  {} · {}",
+                    display_session_source(&right),
+                    short(&right.metrics.model_used, 24)
+                ),
+                theme::style_muted(),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![theme::dot_tag(verdict, verdict_color)]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                pad_display_width(app.t("tui.ui.compare_metric"), metric_w),
+                theme::style_accent_bold(),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                pad_display_width(app.t("tui.ui.compare_baseline"), val_w),
+                theme::style_accent_bold(),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                pad_display_width(app.t("tui.ui.compare_candidate"), val_w),
+                theme::style_accent_bold(),
+            ),
+            Span::raw("  "),
+            Span::styled(app.t("tui.ui.compare_delta"), theme::style_accent_bold()),
+        ]),
+        Line::styled(
+            "─".repeat((inner.width as usize).min(metric_w + val_w * 2 + 18)),
+            theme::style_muted(),
+        ),
+        compare_row(
+            app.t("tui.health"),
+            left.health.to_string(),
+            Style::default().fg(health_color(left.health)),
+            right.health.to_string(),
+            Style::default().fg(health_color(right.health)),
+            format!("{health_delta:+}"),
+            theme::delta_style(f64::from(health_delta), false),
+        ),
+        compare_row(
+            app.t("tui.cost_4"),
+            format_compact_cost(left.metrics.cost_estimated),
+            Style::default(),
+            format_compact_cost(right.metrics.cost_estimated),
+            Style::default(),
+            fmt_signed_cost(cost_delta),
+            theme::delta_style(cost_delta, true),
+        ),
+        compare_row(
+            app.t("tui.tokens_2"),
+            format_tokens(total_tokens(&left)),
+            Style::default(),
+            format_tokens(total_tokens(&right)),
+            Style::default(),
+            fmt_signed_tokens(token_delta),
+            theme::delta_style(token_delta as f64, true),
+        ),
+        compare_row(
+            app.t("tui.ui.cache_hit"),
+            fmt_ratio(cache_left),
+            Style::default(),
+            fmt_ratio(cache_right),
+            Style::default(),
+            cache_delta_text,
+            cache_delta_style,
+        ),
+        compare_row(
+            app.t("tui.tool_failures_2"),
+            left.metrics.tool_calls_fail.to_string(),
+            Style::default(),
+            right.metrics.tool_calls_fail.to_string(),
+            Style::default(),
+            format!("{fail_delta:+}"),
+            theme::delta_style(fail_delta as f64, true),
+        ),
+        compare_row(
+            app.t("tui.time_2"),
+            format_duration(left.metrics.duration_sec),
+            Style::default(),
+            format_duration(right.metrics.duration_sec),
+            Style::default(),
+            fmt_signed_dur(duration_delta),
+            theme::delta_style(duration_delta, true),
+        ),
+        compare_row(
+            app.t("tui.context_2"),
+            format_context_pct(ctx_left),
+            Style::default(),
+            format_context_pct(ctx_right),
+            Style::default(),
+            format!("{ctx_delta:+.0}pp"),
+            theme::delta_style(ctx_delta, true),
+        ),
+        Line::raw(""),
+        Line::styled(
             app.t("tui.positive_numbers_mean_the_second_session_used"),
             theme::style_muted(),
-        ))
-        .wrap(Wrap { trim: false }),
-        sections[2],
+        ),
+    ];
+
+    let total_rows = wrapped_line_count(&lines, inner.width);
+    let max_scroll = total_rows.saturating_sub(inner.height as usize) as u16;
+    let scroll = app.scroll.min(max_scroll);
+    if total_rows > inner.height as usize && scroll == 0 {
+        let hint = format!(" ↓ {}", app.t("tui.scroll"));
+        let hint_w = unicode_width::UnicodeWidthStr::width(hint.as_str()) as u16;
+        if inner.width > hint_w + 12 {
+            let mut heading =
+                theme::section_heading(app.t("tui.compare_sessions"), inner.width - hint_w);
+            heading.spans.push(Span::styled(hint, theme::style_muted()));
+            lines[0] = heading;
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
     );
+}
+
+/// Computes visual row count after word/CJK wrapping to match `Paragraph::wrap(Wrap { trim: false })`.
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_w = width as usize;
+    if max_w == 0 {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .map(|line| {
+            let mut row_count = 1usize;
+            let mut col = 0usize;
+            let mut word = String::new();
+            let flush_word = |word: &mut String, col: &mut usize, row_count: &mut usize| {
+                if word.is_empty() {
+                    return;
+                }
+                let w = unicode_width::UnicodeWidthStr::width(word.as_str());
+                if *col > 0 && *col + w > max_w {
+                    *row_count += 1;
+                    *col = 0;
+                }
+                if w <= max_w {
+                    *col += w;
+                } else {
+                    for ch in word.chars() {
+                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                        if *col + cw > max_w && *col > 0 {
+                            *row_count += 1;
+                            *col = 0;
+                        }
+                        *col += cw;
+                    }
+                }
+                word.clear();
+            };
+            for span in &line.spans {
+                for ch in span.content.chars() {
+                    if ch == '\n' {
+                        flush_word(&mut word, &mut col, &mut row_count);
+                        row_count += 1;
+                        col = 0;
+                    } else if ch.is_whitespace() {
+                        flush_word(&mut word, &mut col, &mut row_count);
+                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+                        if col + cw > max_w && col > 0 {
+                            row_count += 1;
+                            col = 0;
+                        }
+                        col += cw;
+                    } else {
+                        word.push(ch);
+                    }
+                }
+            }
+            flush_word(&mut word, &mut col, &mut row_count);
+            row_count
+        })
+        .sum()
 }
 
 fn render_explorer_header(
@@ -1135,12 +1239,13 @@ fn render_explorer_header(
             Span::raw(range_summary(app)),
         ];
         if totals.security_alerts > 0 {
+            let badge_label = if totals.secret_sessions == totals.security_alerts {
+                app.t("tui.ui.secrets_badge")
+            } else {
+                app.t("tui.ui.security_alerts_badge")
+            };
             spans.push(Span::styled(
-                format!(
-                    " · ⚑ {} {}",
-                    totals.security_alerts,
-                    app.t("tui.ui.secrets_badge")
-                ),
+                format!(" · ⚑ {} {badge_label}", totals.security_alerts),
                 Style::default()
                     .fg(theme::CRIT)
                     .add_modifier(Modifier::BOLD),
@@ -1558,8 +1663,9 @@ fn render_explorer_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             default_preview_lines(app, session, inner.width)
         }
     };
-    // 当预览区内容超出可视高度时，在首行右侧提示可滚动
-    if lines.len() > inner.height as usize {
+    // 按实际折行后的视觉行数判断溢出并限制最大滚动偏移
+    let wrapped_rows = wrapped_line_count(&lines, inner.width);
+    if wrapped_rows > inner.height as usize {
         if let Some(first) = lines.first_mut() {
             let hint = if app.preview_scroll > 0 {
                 format!("↕ +{}", app.preview_scroll)
@@ -1579,7 +1685,8 @@ fn render_explorer_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
             }
         }
     }
-    let max_scroll = lines.len().saturating_sub(inner.height as usize) as u16;
+    let total_rows = wrapped_line_count(&lines, inner.width);
+    let max_scroll = total_rows.saturating_sub(inner.height as usize) as u16;
     let scroll = app.preview_scroll.min(max_scroll);
     frame.render_widget(
         Paragraph::new(lines)
@@ -1861,12 +1968,26 @@ fn project_preview_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'
         },
     ));
 
-    // 按模型拆分本项目花费
+    // 按模型拆分本项目花费（混合模型会话按 model_usage 精确分摊）
     let mut model_spend: BTreeMap<String, f64> = BTreeMap::new();
     let mut source_counts: BTreeMap<String, usize> = BTreeMap::new();
     for item in &sessions {
-        let model = driver_model(item);
-        *model_spend.entry(model).or_default() += item.metrics.cost_estimated;
+        let split_cost: f64 = item
+            .metrics
+            .model_usage
+            .values()
+            .map(|u| u.cost_estimated)
+            .sum();
+        if !item.metrics.model_usage.is_empty()
+            && (split_cost > 0.0 || item.metrics.cost_estimated == 0.0)
+        {
+            for (model, usage) in &item.metrics.model_usage {
+                *model_spend.entry(model.clone()).or_default() += usage.cost_estimated;
+            }
+        } else {
+            let model = driver_model(item);
+            *model_spend.entry(model).or_default() += item.metrics.cost_estimated;
+        }
         *source_counts
             .entry(display_session_source(item))
             .or_default() += 1;
@@ -2576,14 +2697,20 @@ fn tools_preview_lines(session: &Session, language: Language, width: u16) -> Vec
             width,
         ));
         for item in session.diagnostics.file_inefficiencies.iter().take(4) {
-            lines.push(Line::from(vec![
-                Span::styled("• ", Style::default().fg(theme::WARN)),
-                Span::styled(item.kind.clone(), Style::default().fg(theme::WARN)),
-                Span::raw(format!(
+            let kind_label = i18n::file_inefficiency_kind_label(&item.kind, language);
+            let detail = if item.target.is_empty() {
+                format!("  {}", item.detail_for(language))
+            } else {
+                format!(
                     "  {} ({}x)",
                     short(&item.target, (width as usize).saturating_sub(26)),
                     item.count
-                )),
+                )
+            };
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::WARN)),
+                Span::styled(kind_label, Style::default().fg(theme::WARN)),
+                Span::raw(detail),
             ]));
         }
     }
@@ -2615,7 +2742,11 @@ fn tools_preview_lines(session: &Session, language: Language, width: u16) -> Vec
         for sig in session.diagnostics.risk_signals.iter().take(3) {
             lines.push(Line::from(vec![
                 Span::styled("• ", Style::default().fg(theme::CRIT)),
-                Span::raw(format!("{} ({}x)", sig.kind, sig.count)),
+                Span::raw(format!(
+                    "{} ({}x)",
+                    i18n::risk_signal_kind_label(&sig.kind, language),
+                    sig.count
+                )),
             ]));
         }
     }
@@ -2961,15 +3092,21 @@ fn detail_files_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'sta
             width,
         ));
         for item in &session.diagnostics.file_inefficiencies {
+            let kind_label = i18n::file_inefficiency_kind_label(&item.kind, language);
+            let detail = if item.target.is_empty() {
+                item.detail_for(language)
+            } else {
+                format!("{} ({}x)", item.target, item.count)
+            };
             lines.push(Line::from(vec![
                 Span::styled("• ", Style::default().fg(theme::WARN)),
                 Span::styled(
-                    format!("{} ", item.kind),
+                    format!("{kind_label} "),
                     Style::default()
                         .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!("{} ({}x)", item.target, item.count)),
+                Span::raw(detail),
             ]));
         }
     }
@@ -3151,7 +3288,11 @@ fn render_detail_sidebar(frame: &mut Frame<'_>, app: &App, session: &Session, ar
         }
         for sig in session.diagnostics.risk_signals.iter().take(2) {
             text.push(Line::styled(
-                format!("• {} ({}x)", sig.kind, sig.count),
+                format!(
+                    "• {} ({}x)",
+                    i18n::risk_signal_kind_label(&sig.kind, app.language),
+                    sig.count
+                ),
                 Style::default().fg(theme::CRIT),
             ));
         }
@@ -4205,13 +4346,7 @@ fn styled_explorer_evidence(session: &Session, language: Language) -> Vec<(Color
         ));
     }
     if let Some(first_ineff) = session.diagnostics.file_inefficiencies.first() {
-        evidence.push((
-            theme::WARN,
-            format!(
-                "{}: {} ({}x)",
-                first_ineff.kind, first_ineff.target, first_ineff.count
-            ),
-        ));
+        evidence.push((theme::WARN, first_ineff.detail_for(language)));
     }
     for anomaly in session
         .anomalies

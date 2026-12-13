@@ -134,6 +134,12 @@ struct GoMetrics {
     peak_prompt_tokens: i64,
     #[serde(
         default,
+        rename = "PeakContextLimit",
+        skip_serializing_if = "is_zero_usize"
+    )]
+    peak_context_limit: usize,
+    #[serde(
+        default,
         rename = "CacheBustEvents",
         skip_serializing_if = "is_zero_usize"
     )]
@@ -723,6 +729,7 @@ impl GoMetrics {
             tokens_cache_w_1h: metrics.tokens_cache_w_1h,
             tokens_cache_r: metrics.tokens_cache_r,
             peak_prompt_tokens: metrics.peak_prompt_tokens,
+            peak_context_limit: metrics.peak_context_limit,
             cache_bust_events: metrics.cache_bust_events,
             cache_bust_cost: metrics.cache_bust_cost,
             gaps_sec: metrics.gaps_sec.clone(),
@@ -767,6 +774,7 @@ impl GoMetrics {
             tokens_cache_w_1h: self.tokens_cache_w_1h,
             tokens_cache_r: self.tokens_cache_r,
             peak_prompt_tokens: self.peak_prompt_tokens,
+            peak_context_limit: self.peak_context_limit,
             cache_bust_events: self.cache_bust_events,
             cache_bust_cost: self.cache_bust_cost,
             timestamps: Vec::new(),

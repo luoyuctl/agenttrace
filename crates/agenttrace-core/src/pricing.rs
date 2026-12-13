@@ -131,8 +131,7 @@ struct LiteLlmModel {
 
 pub fn lookup_price(model: &str) -> Price {
     let catalog = pricing_catalog();
-    let model = resolve_alias(model, &catalog.aliases);
-    lookup_price_in(&model, &catalog.entries)
+    resolve_price_with_status(model, catalog, pricing_override_models()).0
 }
 
 /// Returns the model's maximum input context window in tokens, preferring catalog metadata
@@ -217,45 +216,78 @@ fn pricing_match_status_for_catalog(
     catalog: &PricingCatalog,
     override_models: &BTreeSet<String>,
 ) -> &'static str {
+    resolve_price_with_status(model, catalog, override_models).1
+}
+
+/// Resolves both price and provenance status through a single path so they can never diverge.
+fn resolve_price_with_status(
+    model: &str,
+    catalog: &PricingCatalog,
+    override_models: &BTreeSet<String>,
+) -> (Price, &'static str) {
     let trimmed = model.trim();
     if matches!(trimmed, "" | "default" | "unknown") {
-        return "unpriced";
+        return (default_price(), "unpriced");
     }
     if trimmed == "multiple" {
-        return "mixed_models";
+        return (default_price(), "mixed_models");
     }
     let raw_lower = trimmed.to_ascii_lowercase();
     let normalized = normalize_model(trimmed);
     let resolved = resolve_alias(&normalized, &catalog.aliases);
-    if let Some(key) = matching_catalog_key(&resolved, &catalog.entries) {
-        if key != "default" {
-            if override_models.contains(&key) {
-                return "user_override";
-            }
-            if normalized != resolved {
-                return "alias";
-            }
-            return if key == raw_lower {
-                "exact"
-            } else {
-                "normalized"
-            };
-        }
-    }
+    let via_alias = normalized != resolved;
     let builtin = builtin_pricing();
-    if let Some(key) = matching_catalog_key(&resolved, &builtin) {
+
+    // 1. Exact or equivalent normalized variants (dot<->hyphen version swaps) in catalog then builtin.
+    let exact_variants = exact_and_normalized_variants(&resolved);
+    if let Some((key, price)) = exact_variants
+        .iter()
+        .find_map(|v| catalog.entries.get(v).map(|p| (v.as_str(), *p)))
+    {
         if key != "default" {
-            if normalized != resolved {
-                return "alias";
-            }
-            return if key == raw_lower {
+            let status = if override_models.contains(key) {
+                "user_override"
+            } else if via_alias {
+                "alias"
+            } else if key == raw_lower {
                 "exact"
             } else {
                 "normalized"
             };
+            return (price, status);
         }
     }
-    "fallback_default"
+    if let Some((key, price)) = exact_variants
+        .iter()
+        .find_map(|v| builtin.get(v).map(|p| (v.as_str(), *p)))
+    {
+        if key != "default" {
+            let status = if via_alias {
+                "alias"
+            } else if key == raw_lower {
+                "exact"
+            } else {
+                "normalized"
+            };
+            return (price, status);
+        }
+    }
+
+    // 2. Family-level fallbacks (e.g. DeepSeek v3/r1 variants) provide a best-effort estimate
+    //    but are explicitly labeled `fallback_default` rather than exact/normalized.
+    let family_variants = family_fallback_variants(&resolved);
+    if let Some(price) = family_variants
+        .iter()
+        .find_map(|v| catalog.entries.get(v).copied())
+        .or_else(|| family_variants.iter().find_map(|v| builtin.get(v).copied()))
+    {
+        return (price, "fallback_default");
+    }
+
+    (
+        builtin.get("default").copied().unwrap_or_default(),
+        "fallback_default",
+    )
 }
 
 pub fn has_specific_price(model: &str) -> bool {
@@ -507,17 +539,15 @@ fn write_pricing_cache(raw: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn lookup_price_in(model: &str, entries: &BTreeMap<String, Price>) -> Price {
-    if let Some(key) = matching_catalog_key(model, entries) {
-        return entries.get(&key).copied().unwrap_or_default();
-    }
-    let builtin = builtin_pricing();
-    for variant in match_variants(model) {
-        if let Some(price) = builtin.get(&variant) {
-            return *price;
-        }
-    }
-    builtin.get("default").copied().unwrap_or_default()
+    let catalog = PricingCatalog {
+        entries: entries.clone(),
+        aliases: BTreeMap::new(),
+        source: "test".to_string(),
+        loaded_at: None,
+    };
+    resolve_price_with_status(model, &catalog, &BTreeSet::new()).0
 }
 
 fn matching_catalog_key(model: &str, entries: &BTreeMap<String, Price>) -> Option<String> {
@@ -626,7 +656,7 @@ fn provider_priority(provider: &str) -> i32 {
     }
 }
 
-fn match_variants(raw: &str) -> Vec<String> {
+fn exact_and_normalized_variants(raw: &str) -> Vec<String> {
     let normalized = normalize_model(raw);
     // Refuse trailing-segment stripping (`-4-9`, `-mini`, `-flash`): dropping a version
     // or size suffix would silently price an unknown model as a neighbouring family member.
@@ -637,6 +667,12 @@ fn match_variants(raw: &str) -> Vec<String> {
     if let Some(swapped) = swap_version_separator(&normalized, '-', '.') {
         variants.push(swapped);
     }
+    variants
+}
+
+fn family_fallback_variants(raw: &str) -> Vec<String> {
+    let normalized = normalize_model(raw);
+    let mut variants = Vec::new();
     if normalized.contains("deepseek") {
         if normalized.contains("v3") || normalized.contains("chat") {
             variants.push("deepseek-chat".to_string());
@@ -647,6 +683,12 @@ fn match_variants(raw: &str) -> Vec<String> {
             variants.push("deepseek-r1".to_string());
         }
     }
+    variants
+}
+
+fn match_variants(raw: &str) -> Vec<String> {
+    let mut variants = exact_and_normalized_variants(raw);
+    variants.extend(family_fallback_variants(raw));
     variants
 }
 
@@ -687,8 +729,9 @@ fn normalize_model(raw: &str) -> String {
             }
         }
     }
-    value = strip_date_suffix(&value);
+    // Strip :v1 / @v1 tags before date suffixes so `foo-20260101:v1` normalizes to `foo` in one pass.
     value = strip_version_suffix(&value);
+    value = strip_date_suffix(&value);
     while value.contains("--") {
         value = value.replace("--", "-");
     }
