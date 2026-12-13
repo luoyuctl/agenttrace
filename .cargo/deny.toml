@@ -4,7 +4,10 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  # chrono is marked unmaintained across all versions; tracked separately for jiff/time migration.
+  "RUSTSEC-2026-0543",
+]
 
 [licenses]
 version = 2
