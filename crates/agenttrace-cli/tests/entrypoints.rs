@@ -105,3 +105,51 @@ fn usage_reports_split_by_timezone_and_emit_blocks() {
     let both = run(&["--daily", "--blocks"]);
     assert!(!both.status.success(), "multiple actions must be rejected");
 }
+
+#[test]
+fn waste_json_and_extended_ci_gates_work() {
+    let waste = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .args(["--demo", "--waste", "-f", "json"])
+        .output()
+        .expect("run waste json");
+    assert!(waste.status.success(), "waste json failed: {waste:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&waste.stdout).expect("parse waste json");
+    assert!(doc["waste_score"].as_i64().is_some());
+    assert!(doc["cache"]["hit_rate"].as_f64().is_some());
+
+    // Cost budget gate triggers exit code 2 when exceeded.
+    let gate = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .args(["--demo", "--overview", "--max-cost-usd", "0.0001"])
+        .output()
+        .expect("run cost gate");
+    assert_eq!(gate.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&gate.stderr).contains("total estimated cost"));
+
+    // Secret exposure gate triggers exit code 2 without leaking the secret value.
+    let tmp = std::env::temp_dir().join(format!("agenttrace-secret-gate-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let fake_token = format!("{}{}", "ghp_", "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f");
+    std::fs::write(
+        tmp.join("leak.jsonl"),
+        format!(
+            "{{\"role\":\"user\",\"content\":\"check\",\"timestamp\":\"2026-06-01T10:00:00Z\"}}\n{{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"leaked={fake_token}\",\"timestamp\":\"2026-06-01T10:00:01Z\"}}\n"
+        ),
+    )
+    .expect("write secret fixture");
+    let secret_gate = Command::new(env!("CARGO_BIN_EXE_agenttrace"))
+        .args([
+            "-d",
+            tmp.to_str().unwrap(),
+            "--overview",
+            "--fail-on-secrets",
+        ])
+        .output()
+        .expect("run secret gate");
+    assert_eq!(secret_gate.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&secret_gate.stderr);
+    let stdout = String::from_utf8_lossy(&secret_gate.stdout);
+    assert!(stderr.contains("secret exposure"), "{stderr}");
+    assert!(!stderr.contains(&fake_token));
+    assert!(!stdout.contains(&fake_token));
+    let _ = std::fs::remove_dir_all(tmp);
+}

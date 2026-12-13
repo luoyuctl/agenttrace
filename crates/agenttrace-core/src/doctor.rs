@@ -9,6 +9,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RetentionReport {
+    pub claude_cleanup_period_days: u64,
+    pub configured_explicitly: bool,
+    pub claude_sessions_total: usize,
+    pub claude_sessions_expiring_soon: usize,
+    pub at_risk: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub version: String,
     pub mode: String,
@@ -19,6 +28,8 @@ pub struct DoctorReport {
     pub sessions: usize,
     pub session_files: usize,
     pub directories: Vec<DoctorDirReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionReport>,
     pub recommendations: Vec<String>,
 }
 
@@ -90,6 +101,11 @@ pub fn build_doctor_report(dir: Option<&Path>, demo: bool) -> DoctorReport {
     } else {
         "auto-discovery"
     };
+    let retention = if dir.is_none() && !demo {
+        claude_retention_report(&files)
+    } else {
+        None
+    };
     let mut report = DoctorReport {
         version: VERSION.to_string(),
         mode: mode.to_string(),
@@ -100,10 +116,52 @@ pub fn build_doctor_report(dir: Option<&Path>, demo: bool) -> DoctorReport {
         sessions: files.len() + sqlite_sessions.len(),
         session_files: files.len(),
         directories: doctor_directories(dir, &files, &sqlite_sessions),
+        retention,
         recommendations: Vec::new(),
     };
     report.recommendations = doctor_recommendations(&report, dir, demo);
     report
+}
+
+fn claude_retention_report(files: &[PathBuf]) -> Option<RetentionReport> {
+    let claude_root = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+    let claude_projects = claude_root.join("projects");
+    let claude_files: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| is_under(path, &claude_projects))
+        .collect();
+    if claude_files.is_empty() {
+        return None;
+    }
+    let settings_path = claude_root.join("settings.json");
+    let explicit_days = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("cleanupPeriodDays").and_then(Value::as_u64));
+    let cleanup_days = explicit_days.unwrap_or(30);
+    let warn_age_secs = cleanup_days.saturating_sub(7).max(1) * 86_400;
+    let now = std::time::SystemTime::now();
+    let expiring_soon = claude_files
+        .iter()
+        .filter(|path| {
+            path.metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age.as_secs() >= warn_age_secs)
+        })
+        .count();
+    let at_risk = cleanup_days <= 30 || expiring_soon > 0;
+    Some(RetentionReport {
+        claude_cleanup_period_days: cleanup_days,
+        configured_explicitly: explicit_days.is_some(),
+        claude_sessions_total: claude_files.len(),
+        claude_sessions_expiring_soon: expiring_soon,
+        at_risk,
+    })
 }
 
 fn find_reportable_session_files(dir: Option<&Path>) -> Vec<PathBuf> {
@@ -257,6 +315,9 @@ fn doctor_recommendation_keys(
     if report.cached_valid == 0 {
         keys.push("doctor.rec.no_reusable");
     }
+    if report.retention.as_ref().is_some_and(|r| r.at_risk) {
+        keys.push("doctor.rec.claude_retention");
+    }
     keys
 }
 
@@ -312,6 +373,17 @@ fn doctor_report_text(
         for sample in &dir.failure_samples {
             out.push_str(&format!("    {}: {sample}\n", t("doctor.failed")));
         }
+    }
+    if let Some(retention) = &report.retention {
+        out.push_str(&format!("\n{}:\n", t("doctor.retention")));
+        out.push_str(&format!(
+            "  {}\n",
+            Message::new("doctor.retention_summary")
+                .arg("days", retention.claude_cleanup_period_days)
+                .arg("total", retention.claude_sessions_total)
+                .arg("expiring", retention.claude_sessions_expiring_soon)
+                .render_or(language, "")
+        ));
     }
     out.push_str(&format!("\n{}:\n", t("doctor.recommendations")));
     for key in doctor_recommendation_keys(report, dir, demo) {

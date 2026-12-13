@@ -82,7 +82,7 @@ pub fn parse_raw_session(name: &str, path: &str, raw: &str) -> anyhow::Result<Se
             return session_from_events(name, path, events);
         }
     }
-    if parsed_value.is_none() {
+    if parsed_value.is_none() && looks_like_codex_rollout(raw) {
         if let Some(events) = parse_codex_rollout_jsonl(raw) {
             return session_from_events(name, path, events);
         }
@@ -787,6 +787,10 @@ fn parse_anthropic_message_wrapper(
         .or_else(|| string(doc.get("model")))
         .unwrap_or("unknown")
         .to_string();
+    let provider = string(target.get("provider"))
+        .or_else(|| string(doc.get("provider")))
+        .unwrap_or("")
+        .to_string();
     let mut events = Vec::new();
     if let Some(usage) = target.get("usage").and_then(usage_from_value) {
         events.push(Event {
@@ -794,13 +798,15 @@ fn parse_anthropic_message_wrapper(
             usage,
             model_used: model.clone(),
             source_tool: source_tool.to_string(),
+            provider: provider.clone(),
             ..Event::default()
         });
-    } else if model != "unknown" {
+    } else if model != "unknown" || !provider.is_empty() {
         events.push(Event {
             role: "meta".to_string(),
             model_used: model.clone(),
             source_tool: source_tool.to_string(),
+            provider: provider.clone(),
             ..Event::default()
         });
     }
@@ -1255,6 +1261,7 @@ fn oh_my_pi_message_events(
 ) -> Vec<Event> {
     let role = string(message.get("role")).unwrap_or("");
     let ts = oh_my_pi_timestamp(message.get("timestamp"), entry_ts);
+    let provider = string(message.get("provider")).unwrap_or("").to_string();
     if let Some(next_model) = string(message.get("model")).filter(|value| !value.is_empty()) {
         *model = next_model.to_string();
     }
@@ -1267,6 +1274,7 @@ fn oh_my_pi_message_events(
             usage,
             model_used: model.clone(),
             source_tool: source_tool.to_string(),
+            provider: provider.clone(),
             ..Event::default()
         });
     }
@@ -2069,12 +2077,38 @@ fn parse_codex_rollout_jsonl(raw: &str) -> Option<Vec<Event>> {
     }
 }
 
+/// Returns a UTF-8-safe prefix of `line` up to `max_bytes` bytes (MSRV 1.89 compatible).
+fn line_head(line: &str, max_bytes: usize) -> &str {
+    let mut end = line.len().min(max_bytes);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+// Fast sniff so multi-MB non-Codex JSONL files skip a full Codex line-decode pass.
+fn looks_like_codex_rollout(raw: &str) -> bool {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(25)
+        .any(|line| {
+            let head = line_head(line, 200);
+            head.contains(r#""type":"session_meta""#)
+                || head.contains(r#""type":"turn_context""#)
+                || head.contains(r#""type":"event_msg""#)
+                || head.contains(r#""type":"response_item""#)
+                || head.contains(r#""type": "session_meta""#)
+                || head.contains(r#""type": "turn_context""#)
+                || head.contains(r#""type": "event_msg""#)
+                || head.contains(r#""type": "response_item""#)
+        })
+}
+
 // Codex rollouts are dominated by event_msg payloads (item_completed carries full tool output)
 // and compaction snapshots that the parser discards; skip them before JSON-decoding the line.
 fn codex_line_is_ignorable(line: &str) -> bool {
-    let Some(head) = line.get(..line.len().min(160)) else {
-        return false;
-    };
+    let head = line_head(line, 160);
     if head.contains(r#""type":"compacted""#) {
         return true;
     }
@@ -2116,10 +2150,14 @@ fn codex_token_count_usage(
     if cache_read == 0 {
         cache_read = counts.get("cache_read_input_tokens").copied().unwrap_or(0);
     }
-    let cache_write = counts
+    let mut cache_write = counts
         .get("cache_creation_input_tokens")
         .copied()
         .unwrap_or(0);
+    if cache_write == 0 {
+        // Codex 0.145+ emits `cache_write_input_tokens`.
+        cache_write = counts.get("cache_write_input_tokens").copied().unwrap_or(0);
+    }
     let input = (counts.get("input_tokens").copied().unwrap_or(0) - cache_read).max(0);
     // reasoning_output_tokens is a breakdown of output_tokens, not an addition to it.
     let output = counts.get("output_tokens").copied().unwrap_or(0);
@@ -2148,6 +2186,7 @@ fn token_usage_map(raw: Option<&Value>) -> TokenUsage {
         "cached_input_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
+        "cache_write_input_tokens",
         "reasoning_output_tokens",
     ]
     .iter()
@@ -2170,6 +2209,7 @@ fn token_usage_delta(cur: &TokenUsage, prev: Option<&TokenUsage>) -> TokenUsage 
         "cached_input_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
+        "cache_write_input_tokens",
         "reasoning_output_tokens",
     ]
     .iter()
@@ -2215,12 +2255,16 @@ fn parse_claude_code_jsonl(objs: &[JsonObject]) -> Option<Vec<Event>> {
                 let Some(message) = obj.get("message").and_then(Value::as_object) else {
                     continue;
                 };
-                if model == "unknown" {
-                    if let Some(next_model) = string(message.get("model")).filter(|m| !m.is_empty())
-                    {
+                // Track model switches per turn instead of freezing on the first turn,
+                // while ignoring synthetic stub messages so they never clobber the real model.
+                let turn_model = match string(message.get("model")).filter(|m| !m.is_empty()) {
+                    Some("<synthetic>") => "<synthetic>".to_string(),
+                    Some(next_model) => {
                         model = next_model.to_string();
+                        model.clone()
                     }
-                }
+                    None => model.clone(),
+                };
                 if let Some(usage) = message.get("usage").and_then(usage_from_value) {
                     // Streaming writes one row per content block, each repeating the
                     // message's usage with a growing output count. Fold them into one
@@ -2232,6 +2276,10 @@ fn parse_claude_code_jsonl(objs: &[JsonObject]) -> Option<Vec<Event>> {
                                 let slot = events[index].usage.entry(key).or_insert(0);
                                 *slot = (*slot).max(value);
                             }
+                            if events[index].model_used == "unknown" && turn_model != "<synthetic>"
+                            {
+                                events[index].model_used = turn_model.clone();
+                            }
                         }
                         None => {
                             if !message_id.is_empty() {
@@ -2241,7 +2289,7 @@ fn parse_claude_code_jsonl(objs: &[JsonObject]) -> Option<Vec<Event>> {
                                 role: "meta".to_string(),
                                 timestamp: ts.clone(),
                                 usage,
-                                model_used: model.clone(),
+                                model_used: turn_model.clone(),
                                 source_tool: "claude_code".to_string(),
                                 ..Event::default()
                             });
@@ -2820,6 +2868,7 @@ fn parse_opencode_storage_session(
     sort_opencode_records(&mut messages);
 
     let mut model = opencode_session_model(session);
+    let mut provider = opencode_session_provider(session);
     let mut usage = BTreeMap::new();
     let mut body = Vec::new();
     for msg in messages {
@@ -2827,6 +2876,12 @@ fn parse_opencode_storage_session(
             let msg_model = opencode_message_model(&msg.doc);
             if !msg_model.is_empty() {
                 model = msg_model;
+            }
+        }
+        if provider.is_empty() {
+            let msg_provider = opencode_message_provider(&msg.doc);
+            if !msg_provider.is_empty() {
+                provider = msg_provider;
             }
         }
         let message_had_usage = add_opencode_tokens(&mut usage, msg.doc.get("tokens"));
@@ -2840,10 +2895,11 @@ fn parse_opencode_storage_session(
     }
 
     let mut events = Vec::new();
-    if model != "unknown" || usage_has_values(&usage) {
+    if model != "unknown" || !provider.is_empty() || usage_has_values(&usage) {
         events.push(Event {
             role: "meta".to_string(),
             model_used: model,
+            provider,
             source_tool: "opencode".to_string(),
             usage: if usage_has_values(&usage) {
                 usage
@@ -3111,6 +3167,27 @@ fn opencode_session_model(session: &Map<String, Value>) -> String {
 fn opencode_message_model(msg: &Map<String, Value>) -> String {
     string(msg.get("modelID"))
         .or_else(|| string(msg.get("model")))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn opencode_session_provider(session: &Map<String, Value>) -> String {
+    session
+        .get("model")
+        .and_then(Value::as_object)
+        .and_then(|model| string(model.get("providerID")))
+        .or_else(|| string(session.get("providerID")))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn opencode_message_provider(msg: &Map<String, Value>) -> String {
+    string(msg.get("providerID"))
+        .or_else(|| {
+            msg.get("model")
+                .and_then(Value::as_object)
+                .and_then(|model| string(model.get("providerID")))
+        })
         .unwrap_or("")
         .to_string()
 }
@@ -3603,11 +3680,25 @@ fn kimi_message_events(message: &Map<String, Value>, model: &str, events: &mut V
 
 fn jsonl_objects(raw: &str) -> impl Iterator<Item = Map<String, Value>> + '_ {
     raw.lines()
+        .filter(|line| !jsonl_line_is_ignorable_noise(line))
         .filter_map(|line| parse_jsonl_value_lenient(line.trim()))
         .filter_map(|value| match value {
             Value::Object(obj) => Some(obj),
             _ => None,
         })
+}
+
+// Claude Code emits large `progress`, `file-history-snapshot`, and `queue-operation` lines
+// that carry neither messages nor usage; skipping them avoids megabytes of wasted JSON decode.
+fn jsonl_line_is_ignorable_noise(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let head = line_head(trimmed, 200);
+    head.contains(r#""type":"file-history-snapshot""#)
+        || head.contains(r#""type":"queue-operation""#)
+        || (head.contains(r#""type":"progress""#) && !head.contains(r#""message""#))
 }
 
 fn parse_jsonl_value_lenient(line: &str) -> Option<Value> {
@@ -3723,6 +3814,15 @@ fn usage_from_value(value: &Value) -> Option<BTreeMap<String, i64>> {
         {
             usage.insert(target.to_string(), value);
         }
+    }
+    // Anthropic 1-hour ephemeral prompt cache writes are billed at 2x input (vs 1.25x for 5m).
+    if let Some(v) = obj
+        .get("cache_creation")
+        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+        .and_then(number_as_i64)
+        .filter(|&v| v > 0)
+    {
+        usage.insert("cache_creation_1h_input_tokens".to_string(), v);
     }
     if usage.is_empty() {
         None

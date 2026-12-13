@@ -425,7 +425,7 @@ fn rust_writes_and_reuses_go_compatible_session_cache() {
         let doc: Value = serde_json::from_str(&raw).expect("cache json");
         assert_eq!(
             doc.pointer("/schema_version").and_then(Value::as_i64),
-            Some(27)
+            Some(28)
         );
         let entry = doc
             .pointer(&format!("/entries/{}", escape_json_pointer(&session_path)))
@@ -571,7 +571,7 @@ fn rust_refreshes_cache_entries_from_old_schema_version() {
         let doc: Value = serde_json::from_str(&raw).expect("cache json");
         assert_eq!(
             doc.pointer("/schema_version").and_then(Value::as_i64),
-            Some(27)
+            Some(28)
         );
         let entry = doc
             .pointer(&format!("/entries/{}", escape_json_pointer(&session_path)))
@@ -1773,4 +1773,121 @@ fn write_opencode_db(path: &std::path::Path) {
         "#,
     )
     .expect("seed opencode db");
+}
+
+#[test]
+fn rust_claude_code_1h_cache_mixed_model_and_cache_bust() {
+    let root = temp_root("agenttrace-rust-claude-sota");
+    fs::create_dir_all(&root).expect("create temp dir");
+    let path = root.join("mixed.jsonl");
+    let content = [
+        r#"{"type":"assistant","timestamp":"2026-06-01T10:00:00Z","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000000}},"content":[{"type":"text","text":"a"}]}}"#,
+        r#"{"type":"assistant","timestamp":"2026-06-01T10:07:00Z","message":{"id":"m2","role":"assistant","model":"claude-haiku-5-5","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":0}},"content":[{"type":"text","text":"b"}]}}"#,
+    ]
+    .join("\n");
+    fs::write(&path, format!("{content}\n")).expect("write mixed jsonl");
+
+    let session = parse_file(&path).expect("parse mixed session");
+    let m = &session.metrics;
+    // Opus 5.5 1h cache write = $8.00/M; Haiku 5.5 5m cache write = $0.125/M -> total $8.125.
+    assert_eq!(m.tokens_cache_w, 2_000_000);
+    assert_eq!(m.tokens_cache_w_1h, 1_000_000);
+    assert!(
+        (m.cost_estimated - 8.125).abs() < 1e-4,
+        "cost={}",
+        m.cost_estimated
+    );
+    assert_eq!(m.model_used, "claude-opus-5-5");
+    assert_eq!(m.model_usage.len(), 2);
+    assert_eq!(m.provenance.pricing_match_status, "mixed_models");
+    // Turn 2 happened 7 minutes (>5m) after turn 1 with 1M 5m-TTL cache write -> 1 cache bust.
+    assert_eq!(m.cache_bust_events, 1);
+    assert!((m.cache_bust_cost - 0.125).abs() < 1e-4);
+
+    let audit = agenttrace_core::cost_audit(&[session]);
+    assert_eq!(audit.by_provider_model.len(), 2);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn rust_opencode_fixture_preserves_explicit_provider_and_match_status() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+    let fixture = repo_root.join("testdata/opencode/storage/session/project_alpha/ses_abc.json");
+    let session = parse_file(&fixture).expect("parse opencode fixture");
+    assert_eq!(session.metrics.provider, "anthropic");
+    assert!(!session.metrics.provenance.pricing_match_status.is_empty());
+    let audit = agenttrace_core::session_cost_audit(&session);
+    assert_eq!(audit.model_provider, "anthropic");
+}
+
+#[test]
+fn rust_codex_0145_cache_write_input_tokens_parsed() {
+    let root = temp_root("agenttrace-rust-codex-cw");
+    fs::create_dir_all(&root).expect("create temp dir");
+    let path = root.join("rollout.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session_meta","timestamp":"2026-06-01T10:00:00Z","payload":{"model":"gpt-5.4","cwd":"/work/repo"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-06-01T10:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":200,"output_tokens":50},"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":200,"output_tokens":50}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write codex rollout");
+
+    let session = parse_file(&path).expect("parse codex rollout");
+    assert_eq!(session.metrics.tokens_input, 600);
+    assert_eq!(session.metrics.tokens_cache_r, 400);
+    assert_eq!(session.metrics.tokens_cache_w, 200);
+    assert_eq!(session.metrics.tokens_output, 50);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn rust_skips_claude_orphaned_jsonl_and_doctor_reports_retention() {
+    let root = temp_root("agenttrace-rust-retention");
+    let home = root.join("home");
+    let claude_proj = home.join(".claude/projects/demo");
+    fs::create_dir_all(&claude_proj).expect("create claude dir");
+    fs::write(claude_proj.join("good.jsonl"), SAMPLE_JSONL).expect("write good session");
+    fs::write(claude_proj.join("bad.orphaned-123.jsonl"), SAMPLE_JSONL)
+        .expect("write orphaned file");
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"cleanupPeriodDays":30}"#,
+    )
+    .expect("write settings");
+
+    with_home_and_cache(&home, &root.join("cache"), || {
+        let files = find_session_files(Some(&home.join(".claude/projects")));
+        assert_eq!(files, vec![claude_proj.join("good.jsonl")]);
+
+        let doctor = build_doctor_report(None, false);
+        let retention = doctor.retention.expect("retention report");
+        assert_eq!(retention.claude_cleanup_period_days, 30);
+        assert!(retention.configured_explicitly);
+        assert_eq!(retention.claude_sessions_total, 1);
+        assert!(retention.at_risk);
+    });
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn rust_parses_multibyte_utf8_jsonl_spanning_prefix_window_without_panicking() {
+    let chinese = "智能体日志解析必须安全处理多字节字符边界".repeat(12);
+    let raw = format!(
+        "{{\"type\":\"user\",\"timestamp\":\"2026-06-01T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"{chinese}\"}}}}\n{{\"type\":\"assistant\",\"timestamp\":\"2026-06-01T10:00:02Z\",\"message\":{{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":20}},\"content\":[{{\"type\":\"text\",\"text\":\"{chinese}\"}}]}}}}\n"
+    );
+    let session = agenttrace_core::parse_raw_session("utf8", "utf8.jsonl", &raw)
+        .expect("parse multibyte utf8 claude jsonl");
+    assert_eq!(session.metrics.source_tool, "claude_code");
+    assert_eq!(session.metrics.tokens_input, 10);
+    assert_eq!(session.metrics.tokens_output, 20);
 }

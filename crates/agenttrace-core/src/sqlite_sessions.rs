@@ -17,7 +17,9 @@ struct SqliteSessionAgg {
     id: String,
     title: String,
     model: String,
+    provider: String,
     models: BTreeSet<String>,
+    model_usage: std::collections::BTreeMap<String, crate::ModelUsage>,
     start_unix: f64,
     end_unix: f64,
     events: usize,
@@ -320,6 +322,12 @@ fn add_opencode_sqlite_messages(db: &Connection, aggs: &mut HashMap<String, Sqli
             agg.models.insert(model.clone());
             agg.model = model;
         }
+        if agg.provider.is_empty() {
+            let provider = opencode_sqlite_message_provider(&doc);
+            if !provider.is_empty() {
+                agg.provider = provider;
+            }
+        }
         if add_opencode_sqlite_message_tokens(agg, &doc) {
             agg.message_tokens += 1;
         }
@@ -374,8 +382,16 @@ fn add_opencode_sqlite_message_tokens(
         model = agg.model.clone();
     }
     if !model.is_empty() {
-        agg.usage_cost += token_cost_raw(input, output, cache_write, cache_read, &model);
+        let cost = token_cost_raw(input, output, cache_write, cache_read, &model);
+        agg.usage_cost += cost;
         agg.usage_cost_set = true;
+        let entry = agg.model_usage.entry(model).or_default();
+        entry.input += input;
+        entry.output += output;
+        entry.cache_write += cache_write;
+        entry.cache_read += cache_read;
+        entry.cost_estimated += cost;
+        entry.calls += 1;
     }
     true
 }
@@ -389,8 +405,16 @@ fn add_opencode_step_finish_tokens(
     };
     let (input, output, cache_read, cache_write) = add_opencode_tokens_from_map(agg, tokens);
     if !agg.model.is_empty() {
-        agg.usage_cost += token_cost_raw(input, output, cache_write, cache_read, &agg.model);
+        let cost = token_cost_raw(input, output, cache_write, cache_read, &agg.model);
+        agg.usage_cost += cost;
         agg.usage_cost_set = true;
+        let entry = agg.model_usage.entry(agg.model.clone()).or_default();
+        entry.input += input;
+        entry.output += output;
+        entry.cache_write += cache_write;
+        entry.cache_read += cache_read;
+        entry.cost_estimated += cost;
+        entry.calls += 1;
     }
 }
 
@@ -430,6 +454,17 @@ fn opencode_sqlite_message_model(doc: &serde_json::Map<String, Value>) -> String
     doc.get("model")
         .and_then(Value::as_object)
         .map(|model| string(model.get("modelID")).to_string())
+        .unwrap_or_default()
+}
+
+fn opencode_sqlite_message_provider(doc: &serde_json::Map<String, Value>) -> String {
+    let direct = string(doc.get("providerID"));
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    doc.get("model")
+        .and_then(Value::as_object)
+        .map(|model| string(model.get("providerID")).to_string())
         .unwrap_or_default()
 }
 
@@ -495,6 +530,20 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
     } else {
         crate::pricing::pricing_source_for(&model)
     };
+    let pricing_match_status = if multiple_models {
+        "mixed_models".to_string()
+    } else {
+        crate::pricing::pricing_match_status(&model).to_string()
+    };
+    let mut model_usage = agg.model_usage;
+    for usage in model_usage.values_mut() {
+        usage.cost_estimated = crate::round4(usage.cost_estimated);
+    }
+    let provider = if !agg.provider.is_empty() {
+        agg.provider.to_ascii_lowercase()
+    } else {
+        crate::pricing::extract_explicit_provider(&model).unwrap_or_default()
+    };
     let mut metrics = Metrics {
         events_total: agg.events,
         user_messages: agg.user_messages,
@@ -508,6 +557,8 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
         tokens_cache_w: agg.cache_write_tokens,
         tokens_cache_r: agg.cache_read_tokens,
         model_used: model,
+        provider,
+        model_usage,
         source_tool: agg.source_tool,
         session_start: unix_seconds_rfc3339(agg.start_unix),
         session_end: unix_seconds_rfc3339(agg.end_unix),
@@ -527,6 +578,7 @@ fn session_from_sqlite_agg(agg: SqliteSessionAgg) -> Session {
                 "calculated_from_tokens".to_string()
             },
             pricing_source,
+            pricing_match_status,
         },
         ..Metrics::default()
     };
