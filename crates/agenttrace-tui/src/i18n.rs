@@ -51,6 +51,19 @@ pub(super) fn explorer_view_label(view: ExplorerView, language: Language) -> &'s
     }
 }
 
+pub(super) fn explorer_view_tab_label(view: ExplorerView, language: Language) -> &'static str {
+    match view {
+        ExplorerView::Attention => pick(language, "tui.ui.tab_attention"),
+        ExplorerView::Recent => pick(language, "tui.ui.tab_recent"),
+        ExplorerView::All => pick(language, "tui.ui.tab_all"),
+        ExplorerView::Projects => pick(language, "tui.ui.tab_projects"),
+        ExplorerView::Context => pick(language, "tui.ui.tab_context"),
+        ExplorerView::Storage => pick(language, "tui.ui.tab_storage"),
+        ExplorerView::Cost => pick(language, "tui.ui.tab_cost"),
+        ExplorerView::Tools => pick(language, "tui.ui.tab_tools"),
+    }
+}
+
 pub(super) fn explorer_view_description(view: ExplorerView, language: Language) -> &'static str {
     match view {
         ExplorerView::Attention => pick(language, "tui.sessions_that_look_unhealthy_or_expensive"),
@@ -125,7 +138,9 @@ pub(super) fn provenance_label(value: &str, language: Language) -> &'static str 
         "estimated_from_text" => pick(language, "tui.estimated_from_text"),
         "timestamp_span" => pick(language, "tui.calculated_from_timestamps"),
         "reported_or_inferred" => pick(language, "tui.recorded_or_inferred"),
-        "calculated_from_tokens" => pick(language, "tui.calculated_from_tokens"),
+        "calculated_from_tokens" | "calculated_per_event_tokens" => {
+            pick(language, "tui.calculated_from_tokens")
+        }
         "calculated_per_message_tokens" => {
             pick(language, "tui.calculated_per_sqlite_message_tokens")
         }
@@ -139,7 +154,7 @@ pub(super) fn risk_label(risk: &str, language: Language) -> &'static str {
     match risk {
         "critical" => pick(language, "tui.critical"),
         "warning" => pick(language, "tui.warning"),
-        "ok" | "normal" | "" => pick(language, "tui.ok_3"),
+        "good" | "ok" | "normal" | "" => pick(language, "tui.ok_3"),
         _ => pick(language, "tui.unknown_risk"),
     }
 }

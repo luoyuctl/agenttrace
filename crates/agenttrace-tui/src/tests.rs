@@ -1620,7 +1620,7 @@ fn ctrl_r_force_reload_clears_session_cache_before_loading() {
     fs::write(
             &cache_path,
             format!(
-                r#"{{"schema_version":27,"entries":{{{0}:{{"mod_time":{1},"size":{2},"session":{{"Name":"cached","Path":{0},"Metrics":{{"SourceTool":"hermes_jsonl","ModelUsed":"cached-model","SessionStart":"2026-05-02T09:00:00Z","ToolArgUsage":{{}}}},"Health":91,"ToolWarnings":[],"Diagnostics":{{}}}}}}}}}}"#,
+                r#"{{"schema_version":28,"entries":{{{0}:{{"mod_time":{1},"size":{2},"session":{{"Name":"cached","Path":{0},"Metrics":{{"SourceTool":"hermes_jsonl","ModelUsed":"cached-model","SessionStart":"2026-05-02T09:00:00Z","ToolArgUsage":{{}}}},"Health":91,"ToolWarnings":[],"Diagnostics":{{}}}}}}}}}}"#,
                 session_path_json,
                 file_mod_time_nanos_for_test(&metadata),
                 metadata.len()
@@ -1836,4 +1836,301 @@ fn live_detail_views_localize_core_messages() {
 
     let english = detail_timeline_empty(&value, Language::En);
     assert!(english.contains("2 gap(s) >60s, max=400s"), "{english}");
+    assert_eq!(i18n::risk_label("good", Language::En), "ok");
+    assert_eq!(i18n::risk_label("good", Language::Zh), "正常");
+    assert_eq!(
+        i18n::provenance_label("calculated_per_event_tokens", Language::En),
+        i18n::provenance_label("calculated_from_tokens", Language::En)
+    );
+}
+
+#[test]
+fn refactored_navigation_shortcuts_switch_views_tabs_and_preview_scroll() {
+    let sessions = (0..6)
+        .map(|i| {
+            let mut s = session(
+                &format!("run-{i}"),
+                "claude_code",
+                "claude-sonnet-4-6",
+                55 + i * 5,
+                0.25 * (i + 1) as f64,
+                "bash",
+            );
+            s.metrics.tokens_input = 4_000;
+            s.metrics.tokens_cache_r = 12_000;
+            s.metrics.tokens_cache_w = 2_000;
+            s
+        })
+        .collect();
+    let mut app = App::new(sessions, "test", None);
+
+    // Direct 1-8 view switching
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('7'),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_view, ExplorerView::Cost);
+
+    // Tab / BackTab cycling with wrap-around
+    app.handle_explorer_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)))
+        .unwrap();
+    assert_eq!(app.explorer_view, ExplorerView::Tools);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)))
+        .unwrap();
+    assert_eq!(app.explorer_view, ExplorerView::Attention);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_view, ExplorerView::Tools);
+
+    // Preview scroll with J/K and reset on list move + g/G jump
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('3'),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_view, ExplorerView::All);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('J'),
+        KeyModifiers::SHIFT,
+    )))
+    .unwrap();
+    assert_eq!(app.preview_scroll, 4);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('K'),
+        KeyModifiers::SHIFT,
+    )))
+    .unwrap();
+    assert_eq!(app.preview_scroll, 0);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::PageDown,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.preview_scroll, 8);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('G'),
+        KeyModifiers::SHIFT,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_selected, 5);
+    assert_eq!(app.preview_scroll, 0);
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('g'),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_selected, 0);
+
+    // Detail mode 1-4 and Tab/BackTab section switching
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_detail, Some(DetailSection::Summary));
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('4'),
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_detail, Some(DetailSection::Files));
+    app.handle_explorer_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)))
+        .unwrap();
+    assert_eq!(app.explorer_detail, Some(DetailSection::Summary));
+    app.handle_explorer_event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )))
+    .unwrap();
+    assert_eq!(app.explorer_detail, Some(DetailSection::Files));
+}
+
+#[test]
+fn refactored_views_surface_sota_telemetry_safely_in_en_and_zh() {
+    let mut rich = session(
+        "mixed-run",
+        "claude_code",
+        "claude-opus-5-5",
+        48,
+        3.45,
+        "Read",
+    );
+    rich.metrics.provider = "anthropic".to_string();
+    rich.metrics.tokens_input = 10_000;
+    rich.metrics.tokens_output = 4_000;
+    rich.metrics.tokens_cache_w = 20_000;
+    rich.metrics.tokens_cache_w_1h = 8_000;
+    rich.metrics.tokens_cache_r = 70_000;
+    rich.metrics.cache_bust_events = 2;
+    rich.metrics.cache_bust_cost = 0.62;
+    rich.metrics.tool_calls_total = 10;
+    rich.metrics.tool_calls_ok = 8;
+    rich.metrics.tool_calls_fail = 2;
+    rich.metrics.model_usage.insert(
+        "claude-opus-5-5".to_string(),
+        agenttrace_core::ModelUsage {
+            input: 8_000,
+            output: 3_000,
+            cache_write: 20_000,
+            cache_write_1h: 8_000,
+            cache_read: 60_000,
+            cost_estimated: 3.10,
+            calls: 5,
+        },
+    );
+    rich.metrics.model_usage.insert(
+        "claude-haiku-4-5".to_string(),
+        agenttrace_core::ModelUsage {
+            input: 2_000,
+            output: 1_000,
+            cache_write: 0,
+            cache_write_1h: 0,
+            cache_read: 10_000,
+            cost_estimated: 0.35,
+            calls: 3,
+        },
+    );
+    rich.diagnostics.context_utilization.utilization_pct = 74.0;
+    rich.diagnostics.context_utilization.risk_level = "warning".to_string();
+    rich.diagnostics.context_utilization.measurement = "measured_peak_tokens".to_string();
+    rich.diagnostics.context_utilization.estimated_total = 148_000;
+    rich.diagnostics.context_utilization.available_for_task = 52_000;
+    rich.diagnostics
+        .alternating_loops
+        .push(agenttrace_core::AlternatingLoop {
+            tool_a: "Edit".to_string(),
+            tool_b: "Bash".to_string(),
+            cycles: 4,
+            severity: "high".to_string(),
+            detail: "Edit <-> Bash alternating 4 cycles".to_string(),
+            i18n: Default::default(),
+        });
+    rich.diagnostics
+        .file_inefficiencies
+        .push(agenttrace_core::FileInefficiency {
+            kind: "duplicate_read".to_string(),
+            target: "src/lib.rs".to_string(),
+            count: 6,
+            severity: "medium".to_string(),
+            detail: "src/lib.rs read 6x".to_string(),
+            i18n: Default::default(),
+        });
+    rich.diagnostics
+        .secret_findings
+        .push(agenttrace_core::SecretFinding {
+            kind: "anthropic_api_key".to_string(),
+            surface: "user_message".to_string(),
+            count: 2,
+        });
+    rich.diagnostics
+        .risk_signals
+        .push(agenttrace_core::RiskSignal {
+            kind: "destructive_command".to_string(),
+            tool_name: "Bash".to_string(),
+            severity: "high".to_string(),
+            count: 1,
+        });
+
+    let baseline = session("baseline-run", "codex_cli", "gpt-5.4", 92, 0.80, "rg");
+    let mut app = App::new(vec![rich, baseline], "test", None);
+
+    // Check Standard & Wide & Compact renders across all views, detail sections, compare, and overlays in EN + ZH
+    for lang in [Language::En, Language::Zh] {
+        app.language = lang;
+        for (w, h) in [(80, 24), (120, 34), (180, 46)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for view in [
+                ExplorerView::Attention,
+                ExplorerView::Recent,
+                ExplorerView::All,
+                ExplorerView::Projects,
+                ExplorerView::Context,
+                ExplorerView::Storage,
+                ExplorerView::Cost,
+                ExplorerView::Tools,
+            ] {
+                app.explorer_view = view;
+                app.explorer_selected = 0;
+                app.explorer_detail = None;
+                app.compare_open = false;
+                app.explorer_overlay = ExplorerOverlay::None;
+                terminal
+                    .draw(|frame| render_explorer(frame, &mut app))
+                    .unwrap();
+                let rendered = format!("{:?}", terminal.backend().buffer());
+                if w >= 120 && view == ExplorerView::Attention {
+                    assert!(rendered.contains("█"), "expected visual gauge bar");
+                    if lang == Language::En {
+                        assert!(rendered.contains("Cache hit"), "{rendered}");
+                        assert!(rendered.contains("secrets"), "{rendered}");
+                        assert!(rendered.contains("mixed models"), "{rendered}");
+                    } else {
+                        assert!(rendered.contains("缓存命中"), "{rendered}");
+                        assert!(rendered.contains("密钥风险"), "{rendered}");
+                        assert!(rendered.contains("多模型"), "{rendered}");
+                    }
+                }
+                if w >= 120 && view == ExplorerView::Cost {
+                    assert!(rendered.contains("claude-haiku-4-5"), "{rendered}");
+                }
+            }
+
+            // Detail tabs
+            app.explorer_view = ExplorerView::All;
+            app.explorer_selected = 0;
+            for section in [
+                DetailSection::Summary,
+                DetailSection::Timeline,
+                DetailSection::Context,
+                DetailSection::Files,
+            ] {
+                app.explorer_detail = Some(section);
+                terminal
+                    .draw(|frame| render_explorer(frame, &mut app))
+                    .unwrap();
+            }
+
+            // Compare view side-by-side table
+            app.explorer_detail = None;
+            app.compare_anchor = None;
+            app.explorer_selected = 0;
+            app.handle_explorer_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+            app.explorer_selected = 1;
+            app.compare_open = true;
+            terminal
+                .draw(|frame| render_explorer(frame, &mut app))
+                .unwrap();
+            let cmp = format!("{:?}", terminal.backend().buffer());
+            if lang == Language::En {
+                assert!(cmp.contains("Baseline [A]"), "{cmp}");
+                assert!(cmp.contains("Candidate [B]"), "{cmp}");
+            } else {
+                assert!(cmp.contains("基线 [A]"), "{cmp}");
+                assert!(cmp.contains("对比 [B]"), "{cmp}");
+            }
+
+            // Overlays
+            app.compare_open = false;
+            for overlay in [
+                ExplorerOverlay::ViewPicker,
+                ExplorerOverlay::Filter,
+                ExplorerOverlay::Command,
+                ExplorerOverlay::Help,
+            ] {
+                app.explorer_overlay = overlay;
+                terminal
+                    .draw(|frame| render_explorer(frame, &mut app))
+                    .unwrap();
+            }
+            app.explorer_overlay = ExplorerOverlay::None;
+        }
+    }
 }

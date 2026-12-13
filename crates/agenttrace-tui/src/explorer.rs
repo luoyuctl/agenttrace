@@ -46,6 +46,7 @@ pub(super) struct VisibleTotals {
     tokens: i64,
     cost: f64,
     attention: usize,
+    security_alerts: usize,
 }
 
 impl App {
@@ -66,6 +67,10 @@ impl App {
             attention: visible
                 .iter()
                 .filter(|session| needs_attention(session))
+                .count(),
+            security_alerts: visible
+                .iter()
+                .filter(|session| theme::session_security_signal_count(session) > 0)
                 .count(),
         };
         self.totals_cache
@@ -171,10 +176,12 @@ impl App {
             KeyCode::Char('!') => {
                 self.filter_critical_sessions();
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
             }
             KeyCode::Char('$') => {
                 self.filter_costly_sessions();
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
             }
             KeyCode::Char('s') if self.explorer_view == ExplorerView::Projects => {
                 if let Some(project) = self.explorer_session().map(resolve_project) {
@@ -183,6 +190,7 @@ impl App {
                     self.refresh_filtered();
                     self.explorer_view = ExplorerView::All;
                     self.explorer_selected = 0;
+                    self.preview_scroll = 0;
                     self.status =
                         format!("{}: {}", self.t("tui.project_filter"), project.display_name);
                 }
@@ -190,22 +198,75 @@ impl App {
             KeyCode::Char('s') => {
                 self.filter_selected_source();
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
             }
             KeyCode::Char('S') => {
                 self.filter_top_driver(DriverKind::Source);
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
             }
             KeyCode::Char('M') => {
                 self.filter_top_driver(DriverKind::Model);
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
             }
             KeyCode::Char('R') => self.cycle_range(),
-            KeyCode::Char('G') => {
+            // 快捷数字键：主列表 1-8 切视图，详情页 1-4 切标签页
+            KeyCode::Char(c @ '1'..='8')
+                if self.explorer_detail.is_none() && !self.compare_open =>
+            {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some(&view) = VIEW_CHOICES.get(idx) {
+                    self.set_explorer_view(view);
+                }
+            }
+            KeyCode::Char(c @ '1'..='4')
+                if self.explorer_detail.is_some() && !self.compare_open =>
+            {
+                let idx = (c as u8 - b'1') as usize;
+                if let Some(&section) = DETAIL_SECTIONS.get(idx) {
+                    self.explorer_detail = Some(section);
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Tab | KeyCode::Char(']')
+                if self.explorer_detail.is_none() && !self.compare_open =>
+            {
+                self.cycle_explorer_view(1);
+            }
+            KeyCode::BackTab | KeyCode::Char('[')
+                if self.explorer_detail.is_none() && !self.compare_open =>
+            {
+                self.cycle_explorer_view(-1);
+            }
+            KeyCode::Tab if self.explorer_detail.is_some() && !self.compare_open => {
+                self.cycle_detail_section(1);
+            }
+            KeyCode::BackTab if self.explorer_detail.is_some() && !self.compare_open => {
+                self.cycle_detail_section(-1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if self.explorer_detail.is_some() || self.compare_open {
+                    self.scroll = 0;
+                } else {
+                    self.explorer_selected = 0;
+                    self.selected = 0;
+                    self.preview_scroll = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
                 let count = self.explorer_indices().len();
-                if count > 0 {
+                if count > 0 && self.explorer_detail.is_none() && !self.compare_open {
                     self.explorer_selected = count - 1;
                     self.selected = self.explorer_selected;
+                    self.preview_scroll = 0;
                 }
+            }
+            KeyCode::Char('J') if self.explorer_detail.is_none() && !self.compare_open => {
+                self.preview_scroll = self.preview_scroll.saturating_add(4);
+            }
+            KeyCode::Char('K') if self.explorer_detail.is_none() && !self.compare_open => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(4);
             }
             KeyCode::Esc if self.compare_open => {
                 self.compare_open = false;
@@ -219,6 +280,7 @@ impl App {
                     self.clear_filters();
                     self.refresh_filtered();
                     self.explorer_selected = 0;
+                    self.preview_scroll = 0;
                     self.status = self.t("tui.filter_cleared").to_string();
                 }
             }
@@ -230,16 +292,28 @@ impl App {
             }
             KeyCode::Char('j') if self.explorer_detail.is_some() => self.move_detail_session(1),
             KeyCode::Char('k') if self.explorer_detail.is_some() => self.move_detail_session(-1),
-            KeyCode::Down if self.explorer_detail.is_some() => {
+            KeyCode::Down if self.explorer_detail.is_some() || self.compare_open => {
                 self.scroll = self.scroll.saturating_add(1)
             }
-            KeyCode::Up if self.explorer_detail.is_some() => {
+            KeyCode::Up if self.explorer_detail.is_some() || self.compare_open => {
                 self.scroll = self.scroll.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_explorer(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_explorer(-1),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(8),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
+            KeyCode::PageDown => {
+                if self.explorer_detail.is_some() || self.compare_open {
+                    self.scroll = self.scroll.saturating_add(8);
+                } else {
+                    self.preview_scroll = self.preview_scroll.saturating_add(8);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.explorer_detail.is_some() || self.compare_open {
+                    self.scroll = self.scroll.saturating_sub(8);
+                } else {
+                    self.preview_scroll = self.preview_scroll.saturating_sub(8);
+                }
+            }
             KeyCode::Right if self.explorer_detail.is_some() => self.move_detail_section(1),
             KeyCode::Left | KeyCode::Char('h') if self.explorer_detail.is_some() => {
                 self.move_detail_section(-1)
@@ -448,9 +522,7 @@ impl App {
             }
             ExplorerOverlay::ViewPicker => {
                 if let Some(view) = VIEW_CHOICES.get(self.overlay_selected) {
-                    self.explorer_view = *view;
-                    self.explorer_detail = None;
-                    self.explorer_selected = 0;
+                    self.set_explorer_view(*view);
                 }
                 self.explorer_overlay = ExplorerOverlay::None;
             }
@@ -508,6 +580,7 @@ impl App {
                 }
                 self.explorer_detail = None;
                 self.explorer_selected = 0;
+                self.preview_scroll = 0;
                 self.explorer_overlay = ExplorerOverlay::None;
                 self.input.clear();
             }
@@ -526,8 +599,37 @@ impl App {
             .collect()
     }
 
+    fn set_explorer_view(&mut self, view: ExplorerView) {
+        self.explorer_view = view;
+        self.explorer_detail = None;
+        self.explorer_selected = 0;
+        self.selected = 0;
+        self.preview_scroll = 0;
+    }
+
+    fn cycle_explorer_view(&mut self, delta: isize) {
+        let len = VIEW_CHOICES.len() as isize;
+        let current = VIEW_CHOICES
+            .iter()
+            .position(|view| *view == self.explorer_view)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.set_explorer_view(VIEW_CHOICES[next]);
+    }
+
+    fn cycle_detail_section(&mut self, delta: isize) {
+        let len = DETAIL_SECTIONS.len() as isize;
+        let current = self
+            .explorer_detail
+            .and_then(|section| DETAIL_SECTIONS.iter().position(|item| *item == section))
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.explorer_detail = Some(DETAIL_SECTIONS[next]);
+        self.scroll = 0;
+    }
+
     pub(super) fn move_explorer(&mut self, delta: isize) {
-        if self.explorer_detail.is_some() {
+        if self.explorer_detail.is_some() || self.compare_open {
             self.scroll = if delta > 0 {
                 self.scroll.saturating_add(delta as u16)
             } else {
@@ -539,10 +641,14 @@ impl App {
         if count == 0 {
             self.explorer_selected = 0;
         } else {
-            self.explorer_selected = self
+            let next = self
                 .explorer_selected
                 .saturating_add_signed(delta)
                 .min(count - 1);
+            if next != self.explorer_selected {
+                self.preview_scroll = 0;
+            }
+            self.explorer_selected = next;
             self.selected = self.explorer_selected;
         }
     }
@@ -690,8 +796,21 @@ pub(super) fn render_explorer(frame: &mut Frame<'_>, app: &mut App) {
         );
         return;
     }
+    let show_both_tabs_and_filters = app.has_filters()
+        && area.height >= 26
+        && app.explorer_detail.is_none()
+        && !app.compare_open;
+    let compact_detail_header =
+        !app.has_filters() && (app.explorer_detail.is_some() || app.compare_open);
+    let header_height = if show_both_tabs_and_filters {
+        4
+    } else if compact_detail_header {
+        2
+    } else {
+        3
+    };
     let rows = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(header_height),
         Constraint::Min(8),
         Constraint::Length(3),
     ])
@@ -714,7 +833,7 @@ pub(super) fn render_explorer(frame: &mut Frame<'_>, app: &mut App) {
     };
     let ambient = app.pending_load.is_some() || app.governance_delivery_pending();
     app.motion.begin_frame(scene, ambient, Instant::now());
-    render_explorer_header(frame, app, rows[0]);
+    render_explorer_header(frame, app, rows[0], show_both_tabs_and_filters);
     if loading {
         shared::render_loading_status(frame, app, rows[1]);
     } else if app.compare_open {
@@ -736,72 +855,245 @@ pub(super) fn render_explorer(frame: &mut Frame<'_>, app: &mut App) {
 fn render_compare(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let Some([left, right]) = app.compare_sessions() else {
         frame.render_widget(
-            Paragraph::new(app.t("tui.choose_a_different_session_to_compare")),
-            area,
+            Paragraph::new(app.t("tui.choose_a_different_session_to_compare"))
+                .style(theme::style_subtle()),
+            area.inner(ratatui::layout::Margin {
+                horizontal: 2,
+                vertical: 1,
+            }),
         );
         return;
     };
+    let inner = area.inner(ratatui::layout::Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
     let cost_delta = right.metrics.cost_estimated - left.metrics.cost_estimated;
     let duration_delta = right.metrics.duration_sec - left.metrics.duration_sec;
     let token_delta = total_tokens(&right) - total_tokens(&left);
     let fail_delta = right.metrics.tool_calls_fail as i64 - left.metrics.tool_calls_fail as i64;
-    let verdict = if cost_delta > 0.0 && duration_delta > 0.0 {
-        app.t("tui.the_second_session_was_slower_and_cost")
+    let health_delta = right.health - left.health;
+    let ctx_left = left.diagnostics.context_utilization.utilization_pct;
+    let ctx_right = right.diagnostics.context_utilization.utilization_pct;
+    let ctx_delta = ctx_right - ctx_left;
+    let cache_left = theme::cache_hit_ratio(&left);
+    let cache_right = theme::cache_hit_ratio(&right);
+    let (verdict, verdict_color) = if cost_delta > 0.0 && duration_delta > 0.0 {
+        (
+            app.t("tui.the_second_session_was_slower_and_cost"),
+            theme::CRIT,
+        )
     } else if cost_delta > 0.0 {
-        app.t("tui.the_second_session_cost_more")
+        (app.t("tui.the_second_session_cost_more"), theme::WARN)
     } else if duration_delta > 0.0 {
-        app.t("tui.the_second_session_was_slower")
+        (app.t("tui.the_second_session_was_slower"), theme::WARN)
     } else {
-        app.t("tui.the_second_session_was_faster_or_cheaper")
+        (
+            app.t("tui.the_second_session_was_faster_or_cheaper"),
+            theme::OK,
+        )
     };
-    let text = format!(
-        "{}\n\n{}\n→ {}\n\n{}\n{} {:+.4}\n{} {:+}\n{} {:+}\n{} {:+.1}s\n{} {:+}\n\n{}",
-        app.t("tui.compare_sessions"),
-        left.name,
-        right.name,
-        verdict,
-        app.t("tui.cost_4"),
-        cost_delta,
-        app.t("tui.tokens_2"),
-        token_delta,
-        app.t("tui.tool_failures_2"),
-        fail_delta,
-        app.t("tui.time_2"),
-        duration_delta,
-        app.t("tui.health"),
-        right.health - left.health,
-        app.t("tui.positive_numbers_mean_the_second_session_used",)
-    );
+
+    let sections = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Min(10),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+
+    let name_cap = (inner.width as usize).saturating_sub(28).max(16);
+    let header_lines = vec![
+        theme::section_heading(app.t("tui.compare_sessions"), inner.width),
+        Line::from(vec![
+            theme::pill("A", theme::ACCENT),
+            Span::raw(" "),
+            Span::styled(short(&left.name, name_cap), theme::style_bold()),
+            Span::styled(
+                format!(
+                    "  {} · {}",
+                    display_session_source(&left),
+                    short(&left.metrics.model_used, 24)
+                ),
+                theme::style_muted(),
+            ),
+        ]),
+        Line::from(vec![
+            theme::pill("B", theme::COST_HIGH),
+            Span::raw(" "),
+            Span::styled(short(&right.name, name_cap), theme::style_bold()),
+            Span::styled(
+                format!(
+                    "  {} · {}",
+                    display_session_source(&right),
+                    short(&right.metrics.model_used, 24)
+                ),
+                theme::style_muted(),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![theme::dot_tag(verdict, verdict_color)]),
+    ];
+    frame.render_widget(Paragraph::new(header_lines), sections[0]);
+
+    let cache_row = {
+        let fmt_ratio = |r: Option<f64>| {
+            r.map(|v| format!("{:.0}%", v * 100.0))
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let (delta_text, style) = match (cache_left, cache_right) {
+            (Some(a), Some(b)) => {
+                let diff = (b - a) * 100.0;
+                (format!("{diff:+.0}pp"), theme::delta_style(diff, false))
+            }
+            _ => ("—".to_string(), theme::style_muted()),
+        };
+        Row::new(vec![
+            Cell::from(app.t("tui.ui.cache_hit")).style(theme::style_subtle()),
+            Cell::from(fmt_ratio(cache_left)),
+            Cell::from(fmt_ratio(cache_right)),
+            Cell::from(delta_text).style(style),
+        ])
+    };
+
+    let fmt_signed_cost = |d: f64| {
+        if d.abs() < 1e-9 {
+            "$0".to_string()
+        } else if d > 0.0 {
+            format!("+{}", format_compact_cost(d))
+        } else {
+            format!("-{}", format_compact_cost(-d))
+        }
+    };
+    let fmt_signed_tokens = |d: i64| {
+        if d == 0 {
+            "0".to_string()
+        } else if d > 0 {
+            format!("+{}", format_tokens(d))
+        } else {
+            format!("-{}", format_tokens(-d))
+        }
+    };
+    let fmt_signed_dur = |d: f64| {
+        if !d.is_finite() || d.abs() < 0.05 {
+            "0s".to_string()
+        } else if d > 0.0 {
+            format!("+{}", format_duration(d))
+        } else {
+            format!("-{}", format_duration(-d))
+        }
+    };
+
+    let rows = vec![
+        Row::new(vec![
+            Cell::from(app.t("tui.health")).style(theme::style_subtle()),
+            Cell::from(left.health.to_string())
+                .style(Style::default().fg(health_color(left.health))),
+            Cell::from(right.health.to_string())
+                .style(Style::default().fg(health_color(right.health))),
+            Cell::from(format!("{health_delta:+}"))
+                .style(theme::delta_style(f64::from(health_delta), false)),
+        ]),
+        Row::new(vec![
+            Cell::from(app.t("tui.cost_4")).style(theme::style_subtle()),
+            Cell::from(format_compact_cost(left.metrics.cost_estimated)),
+            Cell::from(format_compact_cost(right.metrics.cost_estimated)),
+            Cell::from(fmt_signed_cost(cost_delta)).style(theme::delta_style(cost_delta, true)),
+        ]),
+        Row::new(vec![
+            Cell::from(app.t("tui.tokens_2")).style(theme::style_subtle()),
+            Cell::from(format_tokens(total_tokens(&left))),
+            Cell::from(format_tokens(total_tokens(&right))),
+            Cell::from(fmt_signed_tokens(token_delta))
+                .style(theme::delta_style(token_delta as f64, true)),
+        ]),
+        cache_row,
+        Row::new(vec![
+            Cell::from(app.t("tui.tool_failures_2")).style(theme::style_subtle()),
+            Cell::from(left.metrics.tool_calls_fail.to_string()),
+            Cell::from(right.metrics.tool_calls_fail.to_string()),
+            Cell::from(format!("{fail_delta:+}"))
+                .style(theme::delta_style(fail_delta as f64, true)),
+        ]),
+        Row::new(vec![
+            Cell::from(app.t("tui.time_2")).style(theme::style_subtle()),
+            Cell::from(format_duration(left.metrics.duration_sec)),
+            Cell::from(format_duration(right.metrics.duration_sec)),
+            Cell::from(fmt_signed_dur(duration_delta))
+                .style(theme::delta_style(duration_delta, true)),
+        ]),
+        Row::new(vec![
+            Cell::from(app.t("tui.context_2")).style(theme::style_subtle()),
+            Cell::from(format_context_pct(ctx_left)),
+            Cell::from(format_context_pct(ctx_right)),
+            Cell::from(format!("{ctx_delta:+.0}pp")).style(theme::delta_style(ctx_delta, true)),
+        ]),
+    ];
+
+    let header = Row::new(vec![
+        app.t("tui.ui.compare_metric"),
+        app.t("tui.ui.compare_baseline"),
+        app.t("tui.ui.compare_candidate"),
+        app.t("tui.ui.compare_delta"),
+    ])
+    .style(theme::style_accent_bold())
+    .bottom_margin(1);
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(18),
+            Constraint::Length(16),
+            Constraint::Length(16),
+            Constraint::Min(14),
+        ],
+    )
+    .header(header)
+    .column_spacing(2);
+    frame.render_widget(table, sections[1]);
+
     frame.render_widget(
-        Paragraph::new(text)
-            .scroll((app.scroll, 0))
-            .wrap(Wrap { trim: false }),
-        area.inner(ratatui::layout::Margin {
-            horizontal: 2,
-            vertical: 1,
-        }),
+        Paragraph::new(Line::styled(
+            app.t("tui.positive_numbers_mean_the_second_session_used"),
+            theme::style_muted(),
+        ))
+        .wrap(Wrap { trim: false }),
+        sections[2],
     );
 }
 
-fn render_explorer_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn render_explorer_header(
+    frame: &mut Frame<'_>,
+    app: &App,
+    area: Rect,
+    show_both_tabs_and_filters: bool,
+) {
     let title = i18n::explorer_view_label(app.explorer_view, app.language);
-    let filters = if app.has_filters() {
-        format!(
+    let totals = app.visible_totals();
+    let filter_line = if app.has_filters() {
+        let filters = format!(
             "{}/{} · [{}] · {}",
             app.filtered.len(),
             app.sessions.len(),
             active_filter_summary(app, app.language),
             app.t("tui.f_edit")
-        )
+        );
+        Line::from(vec![
+            Span::styled(
+                "⚑ ",
+                Style::default()
+                    .fg(theme::WARN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                short(&filters, area.width.saturating_sub(2) as usize),
+                Style::default().fg(theme::WARN),
+            ),
+        ])
     } else {
-        String::new()
+        Line::raw("")
     };
-    let filter_line = Line::styled(
-        short(&filters, area.width as usize),
-        Style::default().fg(Color::Yellow),
-    );
-    if area.width < 140 {
-        let totals = app.visible_totals();
+
+    let brand_line = if area.width < 130 {
         let summary = format!(
             " · {} · {} {} · {}",
             range_label(app.range_filter, app.language),
@@ -813,50 +1105,123 @@ fn render_explorer_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 motion::COUNTER_DURATION,
             ))
         );
-        let used = 13 + unicode_width::UnicodeWidthStr::width(title);
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        "AgentTrace",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" · "),
-                    Span::styled(title, Style::default().fg(Color::Cyan)),
-                    Span::styled(
-                        short(&summary, (area.width as usize).saturating_sub(used)),
-                        Style::default().fg(Color::Gray),
-                    ),
-                ]),
-                filter_line,
-            ])
-            .block(bottom_rule()),
-            area,
-        );
-        return;
+        let used = 15 + unicode_width::UnicodeWidthStr::width(title);
+        let mut spans = vec![
+            Span::styled("◆ ", theme::style_accent_bold()),
+            Span::styled("AgentTrace", theme::style_accent_bold()),
+            Span::styled(" · ", theme::style_muted()),
+            Span::styled(title, theme::style_accent_bold()),
+            Span::styled(
+                short(&summary, (area.width as usize).saturating_sub(used)),
+                theme::style_subtle(),
+            ),
+        ];
+        if totals.security_alerts > 0 && area.width >= 96 {
+            spans.push(Span::styled(
+                format!(" · ⚑{}", totals.security_alerts),
+                Style::default()
+                    .fg(theme::CRIT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        let mut spans = vec![
+            Span::styled("◆ ", theme::style_accent_bold()),
+            Span::styled("AgentTrace", theme::style_accent_bold()),
+            Span::styled("  │  ", theme::style_muted()),
+            Span::styled(title, theme::style_accent_bold()),
+            Span::styled("  │  ", theme::style_muted()),
+            Span::raw(range_summary(app)),
+        ];
+        if totals.security_alerts > 0 {
+            spans.push(Span::styled(
+                format!(
+                    " · ⚑ {} {}",
+                    totals.security_alerts,
+                    app.t("tui.ui.secrets_badge")
+                ),
+                Style::default()
+                    .fg(theme::CRIT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled("  │  ", theme::style_muted()));
+        spans.push(Span::styled(
+            shared::load_summary_line(app),
+            theme::style_subtle(),
+        ));
+        spans.push(Span::styled(app.t("tui.search"), theme::style_muted()));
+        Line::from(spans)
+    };
+
+    let tab_line = view_tab_strip_line(app, area.width);
+    let lines = if show_both_tabs_and_filters {
+        vec![brand_line, tab_line, filter_line]
+    } else if app.has_filters() {
+        vec![brand_line, filter_line]
+    } else if app.explorer_detail.is_none() && !app.compare_open {
+        vec![brand_line, tab_line]
+    } else {
+        vec![brand_line]
+    };
+
+    frame.render_widget(Paragraph::new(lines).block(bottom_rule()), area);
+}
+
+/// Interactive view tab bar (`1 Look here first  2 Recent  3 All ...`) sliding
+/// smoothly around the active view so narrow terminals never clip mid-label.
+fn view_tab_strip_line(app: &App, width: u16) -> Line<'static> {
+    let max_width = width as usize;
+    let active_idx = VIEW_CHOICES
+        .iter()
+        .position(|v| *v == app.explorer_view)
+        .unwrap_or(0);
+    let mut tab_widths: Vec<(usize, String, usize)> = VIEW_CHOICES
+        .iter()
+        .enumerate()
+        .map(|(i, view)| {
+            let label = i18n::explorer_view_tab_label(*view, app.language);
+            let text = format!("{} {label}", i + 1);
+            let w = unicode_width::UnicodeWidthStr::width(text.as_str()) + 2;
+            (i, text, w)
+        })
+        .collect();
+    // 优先保证当前激活标签完整可见，再向左右扩展放入尽量多的相邻视图标签
+    let mut start = active_idx;
+    let mut end = active_idx;
+    let mut used = tab_widths[active_idx].2;
+    loop {
+        let mut grew = false;
+        if end + 1 < tab_widths.len() && used + 1 + tab_widths[end + 1].2 <= max_width {
+            end += 1;
+            used += 1 + tab_widths[end].2;
+            grew = true;
+        }
+        if start > 0 && used + 1 + tab_widths[start - 1].2 <= max_width {
+            start -= 1;
+            used += 1 + tab_widths[start].2;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
     }
-    let line = Line::from(vec![
-        Span::styled(
-            "AgentTrace",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   │   "),
-        Span::styled(title, Style::default().fg(Color::Cyan)),
-        Span::raw(format!(
-            "   │   {}   │   {}",
-            range_summary(app),
-            shared::load_summary_line(app)
-        )),
-        Span::styled(app.t("tui.search"), Style::default().fg(Color::Gray)),
-    ]);
-    frame.render_widget(
-        Paragraph::new(vec![line, filter_line]).block(bottom_rule()),
-        area,
-    );
+    let mut spans = Vec::new();
+    for (idx, text, _) in tab_widths.drain(start..=end) {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        if idx == active_idx {
+            spans.push(theme::pill(text, theme::ACCENT));
+        } else if let Some((num, label)) = text.split_once(' ') {
+            spans.push(Span::styled(format!(" {num}"), theme::style_accent()));
+            spans.push(Span::styled(format!(" {label} "), theme::style_subtle()));
+        } else {
+            spans.push(Span::styled(format!(" {text} "), theme::style_subtle()));
+        }
+    }
+    Line::from(spans)
 }
 
 fn range_summary(app: &App) -> String {
@@ -865,6 +1230,7 @@ fn range_summary(app: &App) -> String {
         tokens,
         cost,
         attention,
+        ..
     } = app.visible_totals();
     format!(
         "{} · {} {} · {} · {} · {} {}",
@@ -976,60 +1342,73 @@ fn render_explorer_master(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_explorer_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let indices = app.explorer_indices();
-    let visible = area.height.saturating_sub(4) as usize;
-    let start = app.explorer_selected.saturating_sub(visible / 2);
-    let mut lines = vec![Line::styled(
-        short(
-            &explorer_list_title(app, &indices),
-            area.width.saturating_sub(2) as usize,
-        ),
-        Style::default().add_modifier(Modifier::BOLD),
-    )];
-    lines.push(cost_trend_line(app, area.width.saturating_sub(2)));
+    let content_width = area.width.saturating_sub(2);
+    let sparkline = cost_trend_line(app, content_width);
+    let has_sparkline = !sparkline.spans.is_empty();
+    let header_rows = if has_sparkline { 3 } else { 2 };
+    let visible = area.height.saturating_sub(header_rows + 1) as usize;
+    let start = if indices.len() <= visible {
+        0
+    } else {
+        app.explorer_selected
+            .saturating_sub(visible / 2)
+            .min(indices.len().saturating_sub(visible))
+    };
+
+    let mut lines = vec![explorer_list_header_line(app, &indices, content_width)];
+    if has_sparkline {
+        lines.push(sparkline);
+    }
+    let has_scrollbar = indices.len() > visible && visible > 0;
+    let row_width = if has_scrollbar {
+        area.width.saturating_sub(1)
+    } else {
+        area.width
+    };
+    lines.push(explorer_column_header(app, row_width));
+
+    let focused = app.explorer_overlay == ExplorerOverlay::None && app.mode == InputMode::Normal;
     let project_totals =
         (app.explorer_view == ExplorerView::Projects).then(|| app.project_totals());
-    for (position, index) in indices.iter().enumerate().skip(start).take(visible) {
+    for (row_offset, (position, index)) in indices
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
         let session = &app.sessions[*index];
         let selected = position == app.explorer_selected;
-        let marker = if selected { "›" } else { " " };
-        let style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(
-                    if app.explorer_overlay == ExplorerOverlay::None
-                        && app.mode == InputMode::Normal
-                    {
-                        Color::Cyan
-                    } else {
-                        Color::DarkGray
-                    },
-                )
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let row = explorer_row_spans(app, session, marker, area.width, project_totals.as_ref());
+        let pinned = app
+            .compare_anchor
+            .as_deref()
+            .is_some_and(|anchor| anchor == App::session_key(session));
+        let mut row = explorer_row_spans(
+            app,
+            session,
+            selected,
+            focused,
+            pinned,
+            row_width,
+            project_totals.as_ref(),
+        );
+        if let Some((glyph, style)) =
+            theme::scrollbar_glyph(row_offset, visible, indices.len(), start)
+        {
+            row.push(Span::styled(glyph, style));
+        }
         if selected {
             let y = area.y + lines.len() as u16;
             if y < area.bottom() {
                 app.motion.selected_row.set(Some(Rect::new(
                     area.x,
                     y,
-                    area.width.saturating_sub(1),
+                    row_width.saturating_sub(1),
                     1,
                 )));
             }
         }
-        lines.push(if selected {
-            Line::styled(
-                row.into_iter()
-                    .map(|span| span.content.into_owned())
-                    .collect::<String>(),
-                style,
-            )
-        } else {
-            Line::from(row)
-        });
+        lines.push(Line::from(row));
     }
     if indices.is_empty() {
         let message = if app.explorer_view == ExplorerView::Attention && !app.filtered.is_empty() {
@@ -1037,7 +1416,8 @@ fn render_explorer_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             app.t("tui.no_sessions_match_the_current_filter")
         };
-        lines.push(Line::styled(message, Style::default().fg(Color::Gray)));
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!("  {message}"), theme::style_subtle()));
     }
     let divider = if ExplorerLayout::for_area(frame.area()) == ExplorerLayout::Compact {
         Block::default()
@@ -1045,130 +1425,362 @@ fn render_explorer_list(frame: &mut Frame<'_>, app: &App, area: Rect) {
         right_rule()
     };
     frame.render_widget(
-        Paragraph::new(lines).block(divider.border_style(Style::default().fg(
-            if app.explorer_overlay == ExplorerOverlay::None && app.mode == InputMode::Normal {
-                Color::Cyan
-            } else {
-                Color::DarkGray
-            },
-        ))),
+        Paragraph::new(lines).block(divider.border_style(Style::default().fg(if focused {
+            theme::ACCENT
+        } else {
+            theme::MUTED
+        }))),
         area,
     );
 }
 
+fn explorer_list_header_line(app: &App, indices: &[usize], width: u16) -> Line<'static> {
+    let counter = if indices.is_empty() {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", app.explorer_selected + 1, indices.len())
+    };
+    let counter_w = counter.len();
+    let avail = (width as usize).saturating_sub(counter_w + 2);
+    let title = format!(
+        "{} ({})",
+        i18n::explorer_list_title(app.explorer_view, app.language),
+        indices.len()
+    );
+    let mut spans = vec![Span::styled(short(&title, avail), theme::style_bold())];
+    let mut used = unicode_width::UnicodeWidthStr::width(spans[0].content.as_ref());
+
+    if app.explorer_view == ExplorerView::Attention && !indices.is_empty() {
+        let urgent = indices
+            .iter()
+            .filter(|index| attention_priority(&app.sessions[**index]) == 1)
+            .count();
+        let slow = indices
+            .iter()
+            .filter(|index| inspect_reason(&app.sessions[**index]) == "latency")
+            .count();
+        let costly = indices
+            .iter()
+            .filter(|index| inspect_reason(&app.sessions[**index]) == "cost")
+            .count();
+        for (count, label, color) in [
+            (urgent, app.t("tui.urgent"), theme::CRIT),
+            (slow, app.t("tui.slow"), theme::LATENCY),
+            (costly, app.t("tui.costly"), theme::COST_HIGH),
+        ] {
+            let chunk = format!(" · {count} {label}");
+            let chunk_w = unicode_width::UnicodeWidthStr::width(chunk.as_str());
+            if used + chunk_w <= avail {
+                spans.push(Span::styled(" · ", theme::style_muted()));
+                spans.push(Span::styled(
+                    format!("{count} {label}"),
+                    Style::default().fg(if count > 0 { color } else { theme::MUTED }),
+                ));
+                used += chunk_w;
+            }
+        }
+    }
+    let gap = (width as usize).saturating_sub(used + counter_w);
+    if gap >= 1 {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(counter, theme::style_muted()));
+    }
+    Line::from(spans)
+}
+
+fn explorer_column_header(app: &App, width: u16) -> Line<'static> {
+    let name_width = (width as usize)
+        .saturating_sub(ROW_VALUE_WIDTH + 12)
+        .max(10);
+    let muted = theme::style_muted();
+    if app.explorer_view == ExplorerView::Projects {
+        let proj_w = name_width.saturating_sub(10).max(8);
+        return Line::from(vec![
+            Span::styled("  ", muted),
+            Span::styled(
+                pad_display_width(app.t("tui.ui.col_project"), proj_w),
+                muted,
+            ),
+            Span::styled(
+                format!("{}  ", pad_left_display_width(app.t("tui.ui.col_runs"), 8)),
+                muted,
+            ),
+            Span::styled(
+                pad_display_width(app.t("tui.ui.col_spend"), ROW_VALUE_WIDTH),
+                muted,
+            ),
+            Span::styled(pad_left_display_width(app.t("tui.ui.col_health"), 6), muted),
+        ]);
+    }
+    let signal_col = match app.explorer_view {
+        ExplorerView::Attention => app.t("tui.ui.col_signal"),
+        ExplorerView::Context => app.t("tui.ui.col_context"),
+        ExplorerView::Storage => app.t("tui.ui.col_size"),
+        ExplorerView::Cost => app.t("tui.ui.col_spend"),
+        ExplorerView::Tools => app.t("tui.ui.col_failures"),
+        ExplorerView::Recent | ExplorerView::All => app.t("tui.ui.col_source"),
+        ExplorerView::Projects => unreachable!(),
+    };
+    Line::from(vec![
+        Span::styled("  ", muted),
+        Span::styled(
+            pad_display_width(app.t("tui.ui.col_session"), name_width),
+            muted,
+        ),
+        Span::styled("  ", muted),
+        Span::styled(pad_display_width(signal_col, ROW_VALUE_WIDTH), muted),
+        Span::styled(pad_left_display_width(app.t("tui.ui.col_health"), 6), muted),
+    ])
+}
+
 fn render_explorer_preview(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let Some(session) = app.explorer_session() else {
-        frame.render_widget(Paragraph::new(app.t("tui.nothing_selected")), area);
+        frame.render_widget(
+            Paragraph::new(app.t("tui.nothing_selected")).style(theme::style_muted()),
+            area.inner(ratatui::layout::Margin {
+                horizontal: 3,
+                vertical: 1,
+            }),
+        );
         return;
     };
     let inner = area.inner(ratatui::layout::Margin {
         horizontal: 3,
         vertical: 1,
     });
-    if app.explorer_view != ExplorerView::Attention
-        && app.explorer_view != ExplorerView::Recent
-        && app.explorer_view != ExplorerView::All
-        && app.explorer_view != ExplorerView::Projects
-    {
-        let text = match app.explorer_view {
-            ExplorerView::Context => context_preview(session, app.language),
-            ExplorerView::Storage => storage_preview(app, session),
-            ExplorerView::Cost => cost_preview(session, app.language),
-            ExplorerView::Tools => tools_preview(session, app.language),
-            ExplorerView::Attention
-            | ExplorerView::Recent
-            | ExplorerView::All
-            | ExplorerView::Projects => unreachable!(),
-        };
-        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
-        return;
+    let mut lines = match app.explorer_view {
+        ExplorerView::Projects => project_preview_lines(app, session, inner.width),
+        ExplorerView::Context => context_preview_lines(session, app.language, inner.width),
+        ExplorerView::Storage => storage_preview_lines(app, session, inner.width),
+        ExplorerView::Cost => cost_preview_lines(session, app.language, inner.width),
+        ExplorerView::Tools => tools_preview_lines(session, app.language, inner.width),
+        ExplorerView::Attention | ExplorerView::Recent | ExplorerView::All => {
+            default_preview_lines(app, session, inner.width)
+        }
+    };
+    // 当预览区内容超出可视高度时，在首行右侧提示可滚动
+    if lines.len() > inner.height as usize {
+        if let Some(first) = lines.first_mut() {
+            let hint = if app.preview_scroll > 0 {
+                format!("↕ +{}", app.preview_scroll)
+            } else {
+                format!("↓ {}", app.t("tui.ui.preview_more"))
+            };
+            let used: usize = first
+                .spans
+                .iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            let hint_w = unicode_width::UnicodeWidthStr::width(hint.as_str());
+            let gap = (inner.width as usize).saturating_sub(used + hint_w);
+            if gap >= 2 {
+                first.spans.push(Span::raw(" ".repeat(gap)));
+                first.spans.push(Span::styled(hint, theme::style_muted()));
+            }
+        }
     }
-    if app.explorer_view == ExplorerView::Projects {
-        frame.render_widget(
-            Paragraph::new(project_preview(app, session)).wrap(Wrap { trim: false }),
-            inner,
-        );
-        return;
-    }
-    let metrics = &session.metrics;
-    let context = &session.diagnostics.context_utilization;
-    let mut lines = vec![
-        Line::styled(app.t("tui.why_look_here"), Style::default().fg(Color::Cyan)),
-        Line::styled(
-            short(&session.name, inner.width as usize),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Line::raw(""),
-        preview_field(app.t("tui.agent"), display_session_source(session)),
-        preview_field(app.t("tui.project"), project_name(session)),
-        preview_field(app.t("tui.model"), metrics.model_used.clone()),
-        Line::raw(""),
-    ];
-    lines.extend(metric_rows(
-        vec![
-            metric_span(
-                app.t("tui.health_3"),
-                (app.motion
-                    .counter(
-                        "preview.health",
-                        f64::from(session.health),
-                        motion::PREVIEW_COUNTER_DURATION,
-                    )
-                    .round() as i64)
-                    .to_string(),
-                health_color(session.health),
-            ),
-            metric_span(
-                app.t("tui.context_2"),
-                format_context_pct(app.motion.counter(
-                    "preview.context",
-                    context.utilization_pct,
-                    motion::PREVIEW_COUNTER_DURATION,
-                )),
-                risk_color(&context.risk_level),
-            ),
-            metric_span(
-                app.t("tui.cost_4"),
-                format_compact_cost(app.motion.counter(
-                    "preview.cost",
-                    metrics.cost_estimated,
-                    motion::PREVIEW_COUNTER_DURATION,
-                )),
-                Color::White,
-            ),
-            metric_span(
-                app.t("tui.time_2"),
-                format_duration(metrics.duration_sec),
-                Color::White,
-            ),
-        ],
-        inner.width,
-    ));
-    lines.extend([
-        Line::raw(""),
-        Line::styled(
-            app.t("tui.what_s_going_on"),
-            Style::default().fg(Color::Cyan),
-        ),
-        Line::raw(primary_finding(session, app.language)),
-        Line::raw(""),
-        Line::styled(app.t("tui.what_we_saw"), Style::default().fg(Color::Cyan)),
-    ]);
-    for evidence in explorer_evidence(session, app.language).into_iter().take(5) {
-        lines.push(Line::raw(format!("• {evidence}")));
-    }
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        app.t("tui.what_to_do"),
-        Style::default().fg(Color::Cyan),
-    ));
-    lines.push(Line::raw(explorer_recommendation(session, app.language)));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let max_scroll = lines.len().saturating_sub(inner.height as usize) as u16;
+    let scroll = app.preview_scroll.min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
-fn project_preview(app: &App, session: &Session) -> String {
+fn default_preview_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'static>> {
+    let metrics = &session.metrics;
+    let context = &session.diagnostics.context_utilization;
+    let reason = inspect_reason(session);
+    let reason_label = i18n::inspect_reason_label(reason, app.language);
+    let secrets = theme::session_secret_count(session);
+    let bar_w = (width as usize / 3).clamp(10, 20);
+
+    let mut eyebrow = vec![
+        Span::styled(app.t("tui.why_look_here"), theme::style_accent_bold()),
+        Span::raw("  "),
+        theme::dot_tag(reason_label, reason_color(reason)),
+    ];
+    if secrets > 0 {
+        eyebrow.push(Span::raw("  "));
+        eyebrow.push(theme::pill(
+            format!("⚑ {secrets} {}", app.t("tui.ui.secrets_badge")),
+            theme::CRIT,
+        ));
+    }
+    if metrics.model_usage.len() > 1 {
+        eyebrow.push(Span::raw("  "));
+        eyebrow.push(Span::styled(
+            format!(
+                "⇄ {} ({})",
+                app.t("tui.ui.mixed_models"),
+                metrics.model_usage.len()
+            ),
+            Style::default().fg(theme::COST_HIGH),
+        ));
+    }
+
+    let mut lines = vec![
+        Line::from(eyebrow),
+        Line::styled(short(&session.name, width as usize), theme::style_bold()),
+        Line::raw(""),
+    ];
+    let meta_w = theme::aligned_label_width(
+        &[
+            app.t("tui.agent"),
+            app.t("tui.project"),
+            app.t("tui.model"),
+            app.t("tui.ui.provider"),
+        ],
+        12,
+    );
+    lines.push(theme::kv_line(
+        app.t("tui.agent"),
+        meta_w,
+        display_session_source(session),
+        Style::default(),
+    ));
+    lines.push(theme::kv_line(
+        app.t("tui.project"),
+        meta_w,
+        project_name(session),
+        Style::default(),
+    ));
+    let model_display = if !metrics.provider.is_empty() {
+        format!("{}  ({})", metrics.model_used, metrics.provider)
+    } else {
+        metrics.model_used.clone()
+    };
+    lines.push(theme::kv_line(
+        app.t("tui.model"),
+        meta_w,
+        short(&model_display, (width as usize).saturating_sub(meta_w + 2)),
+        Style::default(),
+    ));
+    lines.push(Line::raw(""));
+
+    let rolled_health = app
+        .motion
+        .counter(
+            "preview.health",
+            f64::from(session.health),
+            motion::PREVIEW_COUNTER_DURATION,
+        )
+        .round() as i64;
+    let rolled_context = app.motion.counter(
+        "preview.context",
+        context.utilization_pct,
+        motion::PREVIEW_COUNTER_DURATION,
+    );
+    let rolled_cost = app.motion.counter(
+        "preview.cost",
+        metrics.cost_estimated,
+        motion::PREVIEW_COUNTER_DURATION,
+    );
+
+    let gauge_w = theme::aligned_label_width(
+        &[
+            app.t("tui.health_3"),
+            app.t("tui.context_2"),
+            app.t("tui.ui.cache_hit"),
+            app.t("tui.spend"),
+        ],
+        12,
+    );
+    lines.push(theme::bar_row(
+        app.t("tui.health_3"),
+        gauge_w,
+        (rolled_health as f64 / 100.0).clamp(0.0, 1.0),
+        bar_w,
+        health_color(session.health),
+        format!("{rolled_health}/100"),
+        None,
+    ));
+    let ctx_source = if context.measurement == "measured_peak_tokens" {
+        app.t("tui.ui.measured_peak")
+    } else {
+        app.t("tui.ui.estimated_source")
+    };
+    lines.push(theme::bar_row(
+        app.t("tui.context_2"),
+        gauge_w,
+        (rolled_context / 100.0).clamp(0.0, 1.0),
+        bar_w,
+        risk_color(&context.risk_level),
+        format_context_pct(rolled_context),
+        Some(format!(
+            "{} · {ctx_source}",
+            i18n::risk_label(&context.risk_level, app.language)
+        )),
+    ));
+    if let Some(hit) = theme::cache_hit_ratio(session) {
+        let mut cache_notes = Vec::new();
+        if metrics.tokens_cache_w_1h > 0 {
+            cache_notes.push(format!("1h {}", format_tokens(metrics.tokens_cache_w_1h)));
+        }
+        if metrics.cache_bust_events > 0 {
+            cache_notes.push(format!(
+                "{} {}",
+                metrics.cache_bust_events,
+                app.t("tui.ui.cache_busts")
+            ));
+        }
+        lines.push(theme::bar_row(
+            app.t("tui.ui.cache_hit"),
+            gauge_w,
+            hit,
+            bar_w,
+            theme::cache_hit_color(hit),
+            format!("{:.0}%", hit * 100.0),
+            (!cache_notes.is_empty()).then(|| cache_notes.join(" · ")),
+        ));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{}  ", pad_display_width(app.t("tui.spend"), gauge_w)),
+            theme::style_muted(),
+        ),
+        Span::styled(
+            format_compact_cost(rolled_cost),
+            Style::default()
+                .fg(cost_color(metrics.cost_estimated))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", theme::style_muted()),
+        Span::styled(format!("{} ", app.t("tui.time_2")), theme::style_muted()),
+        Span::styled(format_duration(metrics.duration_sec), theme::style_bold()),
+    ]));
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(app.t("tui.what_s_going_on"), width));
+    lines.push(Line::styled(
+        primary_finding(session, app.language),
+        Style::default()
+            .fg(reason_color(reason))
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(app.t("tui.what_we_saw"), width));
+    for (bullet_color, evidence) in styled_explorer_evidence(session, app.language)
+        .into_iter()
+        .take(6)
+    {
+        lines.push(Line::from(vec![
+            Span::styled("• ", Style::default().fg(bullet_color)),
+            Span::raw(evidence),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(app.t("tui.what_to_do"), width));
+    lines.push(Line::raw(explorer_recommendation(session, app.language)));
+    lines
+}
+
+fn project_preview_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'static>> {
     let identity = resolve_project(session);
-    let project = identity.display_name.clone();
     let sessions = app
         .visible_sessions()
         .into_iter()
@@ -1185,77 +1797,258 @@ fn project_preview(app: &App, session: &Session) -> String {
     } else {
         sessions.iter().map(|item| item.health as f64).sum::<f64>() / sessions.len() as f64
     };
-    format!(
-        "{}\n{}\n\n{}\n\n{}",
-        app.t("tui.project_summary"),
-        project,
-        kv_block(&[
-            (app.t("tui.sessions_2"), sessions.len().to_string()),
-            (app.t("tui.estimated_spend"), format_compact_cost(cost)),
-            (app.t("tui.tokens_2"), format_tokens(tokens)),
-            (app.t("tui.average_health"), format!("{average:.0}")),
-            (app.t("tui.need_attention_2"), attention.to_string()),
-        ]),
-        app.t("tui.press_s_to_show_only_this_project",)
-    )
-}
+    let bar_w = (width as usize / 3).clamp(10, 18);
 
-fn context_preview(session: &Session, language: Language) -> String {
-    let value = &session.diagnostics.context_utilization;
-    let params = session
-        .diagnostics
-        .large_params
-        .iter()
-        .take(5)
-        .map(|item| format!("• {}", item.tool_name))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "{}\n{}\n\n{}\n\n{}\n{}\n\n{}\n{}",
-        text(language, "tui.context_filling_up"),
-        session.name,
-        kv_block(&[
-            (
-                text(language, "tui.used"),
-                format_context_pct(value.utilization_pct)
-            ),
-            (
-                text(language, "tui.risk"),
-                i18n::risk_label(&value.risk_level, language).to_string()
-            ),
-            (
-                text(language, "tui.estimated_total"),
-                format_tokens(value.estimated_total as i64)
-            ),
-            (
-                text(language, "tui.conversation"),
-                format_tokens(value.conversation_history as i64)
-            ),
-            (
-                text(language, "tui.system_prompt"),
-                format_tokens(value.system_prompt as i64)
-            ),
-            (
-                text(language, "tui.tool_definitions"),
-                format_tokens(value.tool_definitions as i64)
-            ),
-            (
-                text(language, "tui.room_left"),
-                format_tokens(value.available_for_task as i64)
-            ),
-        ]),
-        text(language, "tui.what_s_taking_space"),
-        if params.is_empty() {
-            text(language, "tui.no_oversized_tool_arguments_showed_up")
+    let mut lines = vec![
+        Line::styled(app.t("tui.project_summary"), theme::style_accent_bold()),
+        Line::styled(
+            short(&identity.display_name, width as usize),
+            theme::style_bold(),
+        ),
+        Line::styled(short(&identity.root, width as usize), theme::style_muted()),
+        Line::raw(""),
+    ];
+
+    let lw = theme::aligned_label_width(
+        &[
+            app.t("tui.sessions_2"),
+            app.t("tui.estimated_spend"),
+            app.t("tui.tokens_2"),
+            app.t("tui.average_health"),
+            app.t("tui.need_attention_2"),
+        ],
+        16,
+    );
+    lines.push(theme::kv_line(
+        app.t("tui.sessions_2"),
+        lw,
+        sessions.len().to_string(),
+        theme::style_bold(),
+    ));
+    lines.push(theme::kv_line(
+        app.t("tui.estimated_spend"),
+        lw,
+        format_compact_cost(cost),
+        Style::default()
+            .fg(cost_color(cost))
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(theme::kv_line(
+        app.t("tui.tokens_2"),
+        lw,
+        format_tokens(tokens),
+        Style::default(),
+    ));
+    lines.push(theme::bar_row(
+        app.t("tui.average_health"),
+        lw,
+        (average / 100.0).clamp(0.0, 1.0),
+        bar_w,
+        health_color(average.round() as i32),
+        format!("{average:.0}"),
+        None,
+    ));
+    lines.push(theme::kv_line(
+        app.t("tui.need_attention_2"),
+        lw,
+        attention.to_string(),
+        if attention > 0 {
+            Style::default()
+                .fg(theme::CRIT)
+                .add_modifier(Modifier::BOLD)
         } else {
-            &params
+            Style::default().fg(theme::OK)
         },
-        text(language, "tui.did_it_compact"),
-        text(language, "tui.we_didn_t_see_a_compaction_event")
-    )
+    ));
+
+    // 按模型拆分本项目花费
+    let mut model_spend: BTreeMap<String, f64> = BTreeMap::new();
+    let mut source_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &sessions {
+        let model = driver_model(item);
+        *model_spend.entry(model).or_default() += item.metrics.cost_estimated;
+        *source_counts
+            .entry(display_session_source(item))
+            .or_default() += 1;
+    }
+    let mut models = model_spend.into_iter().collect::<Vec<_>>();
+    models.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if !models.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(app.t("tui.ui.top_models"), width));
+        let top_cost = models[0].1.max(1e-9);
+        for (model, spend) in models.into_iter().take(4) {
+            let ratio = if cost > 0.0 { spend / top_cost } else { 0.0 };
+            lines.push(theme::bar_row(
+                &short(&model, 18),
+                18,
+                ratio,
+                bar_w.min(14),
+                cost_color(spend),
+                format_compact_cost(spend),
+                None,
+            ));
+        }
+    }
+
+    let mut sources = source_counts.into_iter().collect::<Vec<_>>();
+    sources.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if !sources.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(app.t("tui.ui.top_sources"), width));
+        let max_cnt = sources[0].1.max(1) as f64;
+        for (src, cnt) in sources.into_iter().take(4) {
+            lines.push(theme::bar_row(
+                &short(&src, 18),
+                18,
+                cnt as f64 / max_cnt,
+                bar_w.min(14),
+                theme::ACCENT,
+                cnt.to_string(),
+                None,
+            ));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        app.t("tui.press_s_to_show_only_this_project"),
+        theme::style_accent(),
+    ));
+    lines
 }
 
-fn storage_preview(app: &App, session: &Session) -> String {
+fn context_preview_lines(session: &Session, language: Language, width: u16) -> Vec<Line<'static>> {
+    let value = &session.diagnostics.context_utilization;
+    let risk_col = risk_color(&value.risk_level);
+    let bar_w = (width as usize / 3).clamp(10, 22);
+    let source_tag = if value.measurement == "measured_peak_tokens" {
+        text(language, "tui.ui.measured_peak")
+    } else {
+        text(language, "tui.ui.estimated_source")
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                text(language, "tui.context_filling_up"),
+                theme::style_accent_bold(),
+            ),
+            Span::raw("  "),
+            theme::pill(i18n::risk_label(&value.risk_level, language), risk_col),
+        ]),
+        Line::styled(short(&session.name, width as usize), theme::style_bold()),
+        Line::raw(""),
+    ];
+
+    let lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.used"),
+            text(language, "tui.ui.context_window"),
+            text(language, "tui.estimated_total"),
+            text(language, "tui.conversation"),
+            text(language, "tui.system_prompt"),
+            text(language, "tui.tool_definitions"),
+            text(language, "tui.room_left"),
+        ],
+        16,
+    );
+    let window_tokens =
+        (value.estimated_total + value.available_for_task).max(value.estimated_total);
+    lines.push(theme::bar_row(
+        text(language, "tui.used"),
+        lw,
+        (value.utilization_pct / 100.0).clamp(0.0, 1.0),
+        bar_w,
+        risk_col,
+        format_context_pct(value.utilization_pct),
+        Some(if window_tokens > 0 {
+            format!("{} · {source_tag}", format_tokens(window_tokens as i64))
+        } else {
+            source_tag.to_string()
+        }),
+    ));
+    let total_denom = window_tokens.max(1) as f64;
+    lines.push(theme::kv_line(
+        text(language, "tui.estimated_total"),
+        lw,
+        format_tokens(value.estimated_total as i64),
+        theme::style_bold(),
+    ));
+    for (label, tokens, color) in [
+        (
+            text(language, "tui.conversation"),
+            value.conversation_history,
+            theme::ACCENT,
+        ),
+        (
+            text(language, "tui.system_prompt"),
+            value.system_prompt,
+            theme::LATENCY,
+        ),
+        (
+            text(language, "tui.tool_definitions"),
+            value.tool_definitions,
+            theme::WARN,
+        ),
+        (
+            text(language, "tui.room_left"),
+            value.available_for_task,
+            theme::OK,
+        ),
+    ] {
+        lines.push(theme::bar_row(
+            label,
+            lw,
+            tokens as f64 / total_denom,
+            bar_w.min(16),
+            color,
+            format_tokens(tokens as i64),
+            None,
+        ));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.what_s_taking_space"),
+        width,
+    ));
+    if session.diagnostics.large_params.is_empty() {
+        lines.push(Line::styled(
+            text(language, "tui.no_oversized_tool_arguments_showed_up"),
+            theme::style_subtle(),
+        ));
+    } else {
+        for item in session.diagnostics.large_params.iter().take(5) {
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::WARN)),
+                Span::styled(item.tool_name.clone(), theme::style_bold()),
+                Span::styled(
+                    format!("  ({})", format_bytes(item.size as u64)),
+                    theme::style_muted(),
+                ),
+            ]));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.did_it_compact"),
+        width,
+    ));
+    lines.push(Line::styled(
+        text(language, "tui.we_didn_t_see_a_compaction_event"),
+        theme::style_subtle(),
+    ));
+    let suggestion = value.suggestion_for(language);
+    if !suggestion.trim().is_empty() && value.risk_level != "good" {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(suggestion, Style::default().fg(risk_col)));
+    }
+    lines
+}
+
+fn storage_preview_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'static>> {
     let language = app.language;
     let meta = app.file_meta(session);
     let size = meta.size;
@@ -1263,56 +2056,177 @@ fn storage_preview(app: &App, session: &Session) -> String {
         .modified
         .map(format_modified)
         .unwrap_or_else(|| text(language, "tui.unknown").to_string());
-    format!(
-        "{}\n{}\n\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}\n{}",
-        text(language, "tui.on_this_machine"),
-        session.name,
-        kv_block(&[
-            (text(language, "tui.size"), format_bytes(size)),
-            (text(language, "tui.last_changed"), modified),
-        ]),
-        text(language, "tui.session_file"),
-        session.path,
-        text(language, "tui.workspace"),
-        session.cwd,
-        text(language, "tui.safe_to_know"),
-        text(language, "tui.look_or_archive_it_yourself_agenttrace_never")
-    )
+    let max_size = app
+        .explorer_indices()
+        .iter()
+        .take(50)
+        .map(|idx| app.file_meta(&app.sessions[*idx]).size)
+        .max()
+        .unwrap_or(size)
+        .max(1);
+    let size_color = if size >= 20 * 1024 * 1024 {
+        theme::CRIT
+    } else if size >= 5 * 1024 * 1024 {
+        theme::WARN
+    } else {
+        theme::ACCENT
+    };
+    let bar_w = (width as usize / 3).clamp(10, 20);
+    let lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.size"),
+            text(language, "tui.last_changed"),
+        ],
+        KV_LABEL_MAX,
+    );
+    vec![
+        Line::styled(
+            text(language, "tui.on_this_machine"),
+            theme::style_accent_bold(),
+        ),
+        Line::styled(short(&session.name, width as usize), theme::style_bold()),
+        Line::raw(""),
+        theme::bar_row(
+            text(language, "tui.size"),
+            lw,
+            size as f64 / max_size as f64,
+            bar_w,
+            size_color,
+            format_bytes(size),
+            None,
+        ),
+        theme::kv_line(
+            text(language, "tui.last_changed"),
+            lw,
+            modified,
+            theme::style_subtle(),
+        ),
+        Line::raw(""),
+        theme::section_heading(text(language, "tui.session_file"), width),
+        Line::styled(session.path.clone(), theme::style_subtle()),
+        Line::raw(""),
+        theme::section_heading(text(language, "tui.workspace"), width),
+        Line::styled(
+            if session.cwd.is_empty() {
+                resolve_project(session).root
+            } else {
+                session.cwd.clone()
+            },
+            theme::style_subtle(),
+        ),
+        Line::raw(""),
+        theme::section_heading(text(language, "tui.safe_to_know"), width),
+        Line::styled(
+            text(language, "tui.look_or_archive_it_yourself_agenttrace_never"),
+            theme::style_muted(),
+        ),
+    ]
 }
 
-fn cost_preview(session: &Session, language: Language) -> String {
+fn cost_preview_lines(session: &Session, language: Language, width: u16) -> Vec<Line<'static>> {
     let audit = session_cost_audit(session);
     let unavailable = text(language, "tui.not_available");
+    let hero_val = audit
+        .estimated_cost_usd
+        .unwrap_or(audit.stored_estimated_cost_usd);
     let current_cost = audit
         .estimated_cost_usd
         .map(format_compact_cost)
         .unwrap_or_else(|| unavailable.to_string());
-    let difference = audit
+    let diff_val = audit
         .estimated_cost_usd
-        .map(|cost| format_compact_cost(cost - audit.stored_estimated_cost_usd))
+        .map(|cost| cost - audit.stored_estimated_cost_usd);
+    let difference = diff_val
+        .map(format_compact_cost)
         .unwrap_or_else(|| unavailable.to_string());
-    let component_costs = audit
-        .component_cost_usd
-        .as_ref()
-        .map(|cost| {
-            kv_grid(&[
-                (text(language, "tui.in"), format_compact_cost(cost.input)),
-                (text(language, "tui.out"), format_compact_cost(cost.output)),
-                (
-                    text(language, "tui.cache_write"),
-                    format_compact_cost(cost.cache_write),
-                ),
-                (
-                    text(language, "tui.cache_read"),
-                    format_compact_cost(cost.cache_read),
-                ),
-            ])
-        })
-        .unwrap_or_else(|| unavailable.to_string());
-    let rates = audit
-        .rates_per_million_usd
-        .as_ref()
-        .map(|rate| {
+    let status_color = match audit.pricing_status.as_str() {
+        "catalog_estimate" => theme::OK,
+        "fallback_estimate" | "aggregate_estimate" => theme::WARN,
+        _ => theme::CRIT,
+    };
+    let bar_w = (width as usize / 4).clamp(8, 16);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                text(language, "tui.estimated_spend"),
+                theme::style_accent_bold(),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format_compact_cost(hero_val),
+                Style::default()
+                    .fg(cost_color(hero_val))
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::styled(short(&session.name, width as usize), theme::style_bold()),
+        Line::raw(""),
+    ];
+
+    lines.push(theme::section_heading(
+        text(language, "tui.split_by_token_type"),
+        width,
+    ));
+    let tok_lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.input_tokens"),
+            text(language, "tui.output_tokens"),
+            text(language, "tui.cache_write_2"),
+            text(language, "tui.cache_read_2"),
+            text(language, "tui.total_counted"),
+        ],
+        KV_LABEL_MAX,
+    );
+    let total_tok = audit.tokens.total.max(1) as f64;
+    let comp = audit.component_cost_usd.as_ref();
+    let token_rows = [
+        (
+            text(language, "tui.input_tokens"),
+            audit.tokens.input,
+            comp.map(|c| c.input),
+            theme::ACCENT,
+        ),
+        (
+            text(language, "tui.output_tokens"),
+            audit.tokens.output,
+            comp.map(|c| c.output),
+            theme::COST_HIGH,
+        ),
+        (
+            text(language, "tui.cache_write_2"),
+            audit.tokens.cache_write,
+            comp.map(|c| c.cache_write),
+            theme::WARN,
+        ),
+        (
+            text(language, "tui.cache_read_2"),
+            audit.tokens.cache_read,
+            comp.map(|c| c.cache_read),
+            theme::OK,
+        ),
+    ];
+    for (label, tok, usd, color) in token_rows {
+        let extra = usd.map(format_compact_cost);
+        lines.push(theme::bar_row(
+            label,
+            tok_lw,
+            tok as f64 / total_tok,
+            bar_w,
+            color,
+            format_tokens(tok),
+            extra,
+        ));
+    }
+    lines.push(theme::kv_line(
+        text(language, "tui.total_counted"),
+        tok_lw,
+        format_tokens(audit.tokens.total),
+        theme::style_bold(),
+    ));
+
+    if let Some(rate) = audit.rates_per_million_usd.as_ref() {
+        lines.push(Line::styled(
             format!(
                 "{}  {} ${:.2}  {} ${:.2}  {} ${:.2}  {} ${:.2}",
                 text(language, "tui.price_per_1m_tokens"),
@@ -1324,169 +2238,388 @@ fn cost_preview(session: &Session, language: Language) -> String {
                 rate.cache_write,
                 text(language, "tui.cache_read"),
                 rate.cache_read
-            )
-        })
-        .unwrap_or_else(|| unavailable.to_string());
-    [
-        text(language, "tui.estimated_spend").to_string(),
-        session.name.clone(),
-        String::new(),
-        audit
-            .estimated_cost_usd
-            .map(format_compact_cost)
-            .unwrap_or_else(|| format_compact_cost(audit.stored_estimated_cost_usd)),
-        String::new(),
-        kv_block(&[
-            (
-                text(language, "tui.input_tokens"),
-                format_tokens(audit.tokens.input),
             ),
-            (
-                text(language, "tui.output_tokens"),
-                format_tokens(audit.tokens.output),
-            ),
-            (
-                text(language, "tui.cache_write_2"),
-                format_tokens(audit.tokens.cache_write),
-            ),
-            (
-                text(language, "tui.cache_read_2"),
-                format_tokens(audit.tokens.cache_read),
-            ),
-            (
-                text(language, "tui.total_counted"),
-                format_tokens(audit.tokens.total),
-            ),
-        ]),
-        String::new(),
-        text(language, "tui.price_sources").to_string(),
-        kv_block(&[
-            (
-                text(language, "tui.current_rates"),
-                audit.pricing_source.clone(),
-            ),
-            (
-                text(language, "tui.stored_estimate"),
-                audit.stored_pricing_source.clone(),
-            ),
-            (
-                text(language, "tui.price_status"),
-                i18n::pricing_status_label(&audit.pricing_status, language).to_string(),
-            ),
-            (
-                text(language, "tui.how_complete_the_data_is"),
-                i18n::capability_label(audit.capability, language).to_string(),
-            ),
-            (
-                text(language, "tui.source_model"),
-                format!("{} / {}", audit.provider, audit.model),
-            ),
-        ]),
-        String::new(),
-        text(language, "tui.split_by_token_type").to_string(),
-        component_costs,
-        rates,
-        String::new(),
-        kv_block(&[
-            (
-                text(language, "tui.note"),
-                text(
-                    language,
-                    match audit.pricing_status.as_str() {
-                        "catalog_estimate" => "tui.pricing_note.catalog_estimate",
-                        "fallback_estimate" => "tui.pricing_note.fallback_estimate",
-                        "aggregate_estimate" => "tui.pricing_note.aggregate_estimate",
-                        _ => "tui.pricing_note.unknown",
-                    },
-                )
-                .to_string(),
-            ),
-            (
-                text(language, "tui.historical_stored_estimate"),
-                format_compact_cost(audit.stored_estimated_cost_usd),
-            ),
-            (text(language, "tui.current_rate_estimate"), current_cost),
-            (text(language, "tui.difference"), difference),
-            (
-                text(language, "tui.why_they_differ"),
-                audit.pricing_note.clone(),
-            ),
-        ]),
-        String::new(),
-        text(language, "tui.this_is_a_local_estimate_from_token").to_string(),
-    ]
-    .join("\n")
+            theme::style_muted(),
+        ));
+    }
+
+    if let Some(hit) = theme::cache_hit_ratio(session) {
+        let mut extra = Vec::new();
+        if session.metrics.tokens_cache_w_1h > 0 {
+            extra.push(format!(
+                "{} {}",
+                text(language, "tui.ui.cache_write_1h"),
+                format_tokens(session.metrics.tokens_cache_w_1h)
+            ));
+        }
+        if session.metrics.cache_bust_events > 0 {
+            extra.push(format!(
+                "{} {} ({})",
+                session.metrics.cache_bust_events,
+                text(language, "tui.ui.cache_busts"),
+                format_compact_cost(session.metrics.cache_bust_cost)
+            ));
+        }
+        lines.push(theme::bar_row(
+            text(language, "tui.ui.cache_hit"),
+            tok_lw,
+            hit,
+            bar_w,
+            theme::cache_hit_color(hit),
+            format!("{:.0}%", hit * 100.0),
+            (!extra.is_empty()).then(|| extra.join(" · ")),
+        ));
+    }
+
+    if session.metrics.model_usage.len() > 1 {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(
+            text(language, "tui.ui.model_breakdown"),
+            width,
+        ));
+        let mut models: Vec<(&String, &agenttrace_core::ModelUsage)> =
+            session.metrics.model_usage.iter().collect();
+        models.sort_by(|a, b| {
+            b.1.cost_estimated
+                .total_cmp(&a.1.cost_estimated)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        let max_model_cost = models
+            .first()
+            .map(|(_, u)| u.cost_estimated)
+            .unwrap_or(1.0)
+            .max(1e-9);
+        for (model, usage) in models.into_iter().take(5) {
+            let model_tokens = usage.input + usage.output + usage.cache_write + usage.cache_read;
+            lines.push(theme::bar_row(
+                &short(model, 18),
+                18,
+                usage.cost_estimated / max_model_cost,
+                bar_w.min(12),
+                cost_color(usage.cost_estimated),
+                format_compact_cost(usage.cost_estimated),
+                Some(format_tokens(model_tokens)),
+            ));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.price_sources"),
+        width,
+    ));
+    let src_lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.current_rates"),
+            text(language, "tui.stored_estimate"),
+            text(language, "tui.price_status"),
+            text(language, "tui.how_complete_the_data_is"),
+            text(language, "tui.source_model"),
+        ],
+        KV_LABEL_MAX,
+    );
+    lines.push(theme::kv_line(
+        text(language, "tui.current_rates"),
+        src_lw,
+        audit.pricing_source.clone(),
+        Style::default(),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.stored_estimate"),
+        src_lw,
+        audit.stored_pricing_source.clone(),
+        theme::style_subtle(),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.price_status"),
+        src_lw,
+        i18n::pricing_status_label(&audit.pricing_status, language).to_string(),
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.how_complete_the_data_is"),
+        src_lw,
+        i18n::capability_label(audit.capability, language).to_string(),
+        theme::style_subtle(),
+    ));
+    let source_model = if !session.metrics.provider.is_empty() {
+        format!(
+            "{} / {} ({})",
+            audit.provider, audit.model, session.metrics.provider
+        )
+    } else {
+        format!("{} / {}", audit.provider, audit.model)
+    };
+    lines.push(theme::kv_line(
+        text(language, "tui.source_model"),
+        src_lw,
+        source_model,
+        Style::default(),
+    ));
+
+    lines.push(Line::raw(""));
+    let audit_lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.historical_stored_estimate"),
+            text(language, "tui.current_rate_estimate"),
+            text(language, "tui.difference"),
+            text(language, "tui.note"),
+            text(language, "tui.why_they_differ"),
+        ],
+        KV_LABEL_MAX,
+    );
+    lines.push(theme::kv_line(
+        text(language, "tui.historical_stored_estimate"),
+        audit_lw,
+        format_compact_cost(audit.stored_estimated_cost_usd),
+        theme::style_subtle(),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.current_rate_estimate"),
+        audit_lw,
+        current_cost,
+        theme::style_bold(),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.difference"),
+        audit_lw,
+        difference,
+        diff_val
+            .map(|d| theme::delta_style(d, true))
+            .unwrap_or_else(theme::style_muted),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.note"),
+        audit_lw,
+        text(
+            language,
+            match audit.pricing_status.as_str() {
+                "catalog_estimate" => "tui.pricing_note.catalog_estimate",
+                "fallback_estimate" => "tui.pricing_note.fallback_estimate",
+                "aggregate_estimate" => "tui.pricing_note.aggregate_estimate",
+                _ => "tui.pricing_note.unknown",
+            },
+        )
+        .to_string(),
+        theme::style_subtle(),
+    ));
+    lines.push(theme::kv_line(
+        text(language, "tui.why_they_differ"),
+        audit_lw,
+        audit.pricing_note,
+        theme::style_muted(),
+    ));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        text(language, "tui.this_is_a_local_estimate_from_token"),
+        theme::style_muted(),
+    ));
+    lines
 }
 
-fn tools_preview(session: &Session, language: Language) -> String {
-    let mut usage = session.metrics.tool_usage.iter().collect::<Vec<_>>();
+fn tools_preview_lines(session: &Session, language: Language, width: u16) -> Vec<Line<'static>> {
+    let m = &session.metrics;
+    let bar_w = (width as usize / 3).clamp(10, 18);
+    let mut lines = vec![
+        Line::styled(
+            text(language, "tui.tool_trouble"),
+            theme::style_accent_bold(),
+        ),
+        Line::styled(short(&session.name, width as usize), theme::style_bold()),
+        Line::raw(""),
+    ];
+
+    let lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.ui.tool_success_rate"),
+            text(language, "tui.calls"),
+            text(language, "tui.failed"),
+            text(language, "tui.repeat_loops"),
+        ],
+        KV_LABEL_MAX,
+    );
+    if m.tool_calls_total > 0 {
+        let rate = m.tool_calls_ok as f64 / m.tool_calls_total as f64;
+        let rate_color = if rate >= 0.95 {
+            theme::OK
+        } else if rate >= 0.80 {
+            theme::WARN
+        } else {
+            theme::CRIT
+        };
+        lines.push(theme::bar_row(
+            text(language, "tui.ui.tool_success_rate"),
+            lw,
+            rate,
+            bar_w,
+            rate_color,
+            format!("{:.0}%", rate * 100.0),
+            Some(format!("{}/{}", m.tool_calls_ok, m.tool_calls_total)),
+        ));
+    }
+    lines.push(theme::kv_line(
+        text(language, "tui.calls"),
+        lw,
+        format!(
+            "{}  ({} {} · {} {})",
+            m.tool_calls_total,
+            m.tool_calls_ok,
+            text(language, "tui.succeeded"),
+            m.tool_calls_fail,
+            text(language, "tui.failed")
+        ),
+        if m.tool_calls_fail > 0 {
+            Style::default().fg(theme::CRIT)
+        } else {
+            Style::default()
+        },
+    ));
+    let alt_loops = session.diagnostics.alternating_loops.len();
+    let loop_summary = if alt_loops > 0 {
+        format!(
+            "{}  ·  {alt_loops} {}",
+            session.diagnostics.loop_cost.loop_groups,
+            text(language, "tui.ui.alternating_loops")
+        )
+    } else {
+        session.diagnostics.loop_cost.loop_groups.to_string()
+    };
+    lines.push(theme::kv_line(
+        text(language, "tui.repeat_loops"),
+        lw,
+        loop_summary,
+        if session.diagnostics.loop_cost.loop_groups > 0 || alt_loops > 0 {
+            Style::default()
+                .fg(theme::WARN)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::style_subtle()
+        },
+    ));
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.most_used_tools"),
+        width,
+    ));
+    let mut usage = m.tool_usage.iter().collect::<Vec<_>>();
     usage.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-    let usage = usage
-        .into_iter()
-        .take(6)
-        .map(|(name, count)| format!("{count:>5}  {name}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    if usage.is_empty() {
+        lines.push(Line::styled(
+            text(language, "tui.no_tool_calls_showed_up"),
+            theme::style_subtle(),
+        ));
+    } else {
+        let max_cnt = (*usage[0].1).max(1) as f64;
+        for (name, count) in usage.into_iter().take(6) {
+            lines.push(theme::bar_row(
+                &short(name, 18),
+                18,
+                *count as f64 / max_cnt,
+                bar_w.min(14),
+                theme::ACCENT,
+                format!("{count:>4}"),
+                None,
+            ));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.slowest_tools"),
+        width,
+    ));
     let mut latency = session
         .diagnostics
         .tool_latencies
         .iter()
         .collect::<Vec<_>>();
     latency.sort_by(|a, b| b.p95_sec.partial_cmp(&a.p95_sec).unwrap_or(Ordering::Equal));
-    let latency = latency
-        .into_iter()
-        .take(6)
-        .map(|item| {
-            format!(
-                "{:>7}  {}{}",
-                format_duration(item.p95_sec),
-                item.tool_name,
-                if item.timeouts > 0 {
-                    text(language, "tui.timeout")
-                } else if item.unmatched > 0 {
-                    text(language, "tui.no_result")
-                } else {
-                    ""
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "{}\n{}\n\n{}\n\n{}\n{}\n\n{}\n{}",
-        text(language, "tui.tool_trouble"),
-        session.name,
-        kv_block(&[
-            (
-                text(language, "tui.calls"),
-                session.metrics.tool_calls_total.to_string()
-            ),
-            (
-                text(language, "tui.succeeded"),
-                session.metrics.tool_calls_ok.to_string()
-            ),
-            (
-                text(language, "tui.failed"),
-                session.metrics.tool_calls_fail.to_string()
-            ),
-            (
-                text(language, "tui.repeat_loops"),
-                session.diagnostics.loop_cost.loop_groups.to_string()
-            ),
-        ]),
-        text(language, "tui.most_used_tools"),
-        if usage.is_empty() {
-            text(language, "tui.no_tool_calls_showed_up")
-        } else {
-            &usage
-        },
-        text(language, "tui.slowest_tools"),
-        if latency.is_empty() {
-            text(language, "tui.no_timing_samples_showed_up")
-        } else {
-            &latency
+    if latency.is_empty() {
+        lines.push(Line::styled(
+            text(language, "tui.no_timing_samples_showed_up"),
+            theme::style_subtle(),
+        ));
+    } else {
+        for item in latency.into_iter().take(6) {
+            let dur_col = theme::duration_color(item.p95_sec);
+            let mut spans = vec![
+                Span::styled(
+                    format!("{:>7}  ", format_duration(item.p95_sec)),
+                    Style::default().fg(dur_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(short(&item.tool_name, (width as usize).saturating_sub(20))),
+            ];
+            if item.timeouts > 0 {
+                spans.push(Span::styled(
+                    text(language, "tui.timeout"),
+                    Style::default()
+                        .fg(theme::CRIT)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if item.unmatched > 0 {
+                spans.push(Span::styled(
+                    text(language, "tui.no_result"),
+                    Style::default().fg(theme::WARN),
+                ));
+            }
+            lines.push(Line::from(spans));
         }
-    )
+    }
+
+    if !session.diagnostics.file_inefficiencies.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(
+            text(language, "tui.ui.file_inefficiencies"),
+            width,
+        ));
+        for item in session.diagnostics.file_inefficiencies.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::WARN)),
+                Span::styled(item.kind.clone(), Style::default().fg(theme::WARN)),
+                Span::raw(format!(
+                    "  {} ({}x)",
+                    short(&item.target, (width as usize).saturating_sub(26)),
+                    item.count
+                )),
+            ]));
+        }
+    }
+
+    if theme::session_security_signal_count(session) > 0 {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(
+            text(language, "tui.ui.security_alerts"),
+            width,
+        ));
+        let secret_total = theme::session_secret_count(session);
+        if secret_total > 0 {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "⚑ ",
+                    Style::default()
+                        .fg(theme::CRIT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "{secret_total} {}",
+                        text(language, "tui.ui.secrets_redacted_note")
+                    ),
+                    Style::default().fg(theme::CRIT),
+                ),
+            ]));
+        }
+        for sig in session.diagnostics.risk_signals.iter().take(3) {
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::CRIT)),
+                Span::raw(format!("{} ({}x)", sig.kind, sig.count)),
+            ]));
+        }
+    }
+    lines
 }
 
 fn render_explorer_detail(frame: &mut Frame<'_>, app: &App, section: DetailSection, area: Rect) {
@@ -1496,32 +2629,64 @@ fn render_explorer_detail(frame: &mut Frame<'_>, app: &App, section: DetailSecti
     let header_height = if area.height < 24 { 3 } else { 4 };
     let rows =
         Layout::vertical([Constraint::Length(header_height), Constraint::Min(4)]).split(area);
-    let tabs = DETAIL_SECTIONS
-        .iter()
-        .map(|item| {
-            let label = i18n::detail_section_label(*item, app.language);
-            if *item == section {
-                Span::styled(
-                    format!("  {label}  "),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(format!("  {label}  "), Style::default().fg(Color::Gray))
-            }
-        })
-        .collect::<Vec<_>>();
-    let name_width = rows[0].width.saturating_sub(6) as usize;
+
+    // 详情头部：左侧返回箭头 + 会话名，右侧健康/费用/位置徽章
+    let total = app.explorer_indices().len();
+    let pos_badge = if total > 0 {
+        format!("{}/{}", app.explorer_selected + 1, total)
+    } else {
+        String::new()
+    };
+    let right_badges_str = format!(
+        "● {}  {}  {}",
+        session.health,
+        format_compact_cost(session.metrics.cost_estimated),
+        pos_badge
+    );
+    let right_w = unicode_width::UnicodeWidthStr::width(right_badges_str.as_str());
+    let name_width = (rows[0].width as usize).saturating_sub(right_w + 8).max(12);
+    let title_str = short(&session.name, name_width);
+    let title_w = unicode_width::UnicodeWidthStr::width(title_str.as_str());
+    let gap = (rows[0].width as usize).saturating_sub(title_w + 3 + right_w + 1);
+    let mut header_spans = vec![
+        Span::styled("←  ", theme::style_accent_bold()),
+        Span::styled(title_str, theme::style_bold()),
+    ];
+    if gap >= 2 {
+        header_spans.push(Span::raw(" ".repeat(gap)));
+        header_spans.push(theme::dot_tag(
+            session.health.to_string(),
+            health_color(session.health),
+        ));
+        header_spans.push(Span::styled("  ", theme::style_muted()));
+        header_spans.push(Span::styled(
+            format_compact_cost(session.metrics.cost_estimated),
+            Style::default()
+                .fg(cost_color(session.metrics.cost_estimated))
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !pos_badge.is_empty() {
+            header_spans.push(Span::styled(format!("  {pos_badge}"), theme::style_muted()));
+        }
+    }
+
+    let mut tabs = Vec::new();
+    for (idx, item) in DETAIL_SECTIONS.iter().enumerate() {
+        if idx > 0 {
+            tabs.push(Span::raw("  "));
+        }
+        let label = i18n::detail_section_label(*item, app.language);
+        let tab_text = format!("{} {label}", idx + 1);
+        if *item == section {
+            tabs.push(theme::pill(tab_text, theme::ACCENT));
+        } else {
+            tabs.push(Span::styled(format!(" {}", idx + 1), theme::style_accent()));
+            tabs.push(Span::styled(format!(" {label} "), theme::style_subtle()));
+        }
+    }
+
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(
-                format!("←  {}", short(&session.name, name_width)),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Line::from(tabs),
-        ])
-        .block(bottom_rule()),
+        Paragraph::new(vec![Line::from(header_spans), Line::from(tabs)]).block(bottom_rule()),
         rows[0],
     );
 
@@ -1550,101 +2715,342 @@ fn render_detail_section(
         render_timeline_table(frame, app, session, area);
         return;
     }
-    let text = match section {
-        DetailSection::Summary => {
-            let summary = detail_summary(session, app.language);
-            if app.raw_report_expanded {
-                summary
-            } else {
-                let evidence = explorer_evidence(session, app.language)
-                    .into_iter()
-                    .map(|item| format!("• {item}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "{}\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}",
-                    app.t("tui.what_s_going_on"),
-                    primary_finding(session, app.language),
-                    app.t("tui.what_we_saw"),
-                    evidence,
-                    app.t("tui.what_to_do"),
-                    explorer_recommendation(session, app.language),
-                    app.t("tui.e_full_report_y_copy_safe_summary")
-                )
-            }
-        }
-        DetailSection::Context => explorer_detail_context(session, app.language),
-        DetailSection::Files => detail_files(app, session),
+    let lines = match section {
+        DetailSection::Summary => detail_summary_lines(app, session, area.width),
+        DetailSection::Context => detail_context_lines(session, app.language, area.width),
+        DetailSection::Files => detail_files_lines(app, session, area.width),
         DetailSection::Timeline => unreachable!(),
     };
-    let reason = inspect_reason(session);
     frame.render_widget(
-        Paragraph::new(styled_detail_text(&text, reason))
+        Paragraph::new(lines)
             .scroll((app.scroll, 0))
             .wrap(Wrap { trim: false }),
         area,
     );
 }
 
-const DETAIL_HEADINGS: &[&str] = &[
-    "What's going on",
-    "现在的问题",
-    "What we saw",
-    "我们看到了什么",
-    "What to do",
-    "建议怎么做",
-    "Numbers",
-    "数字",
-    "How complete this is",
-    "信息全不全",
-];
+fn detail_summary_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'static>> {
+    let language = app.language;
+    let reason = inspect_reason(session);
+    let context = &session.diagnostics.context_utilization;
+    let bar_w = (width as usize / 3).clamp(12, 24);
+    let mut lines = vec![
+        theme::section_heading(app.t("tui.what_s_going_on"), width),
+        Line::styled(
+            primary_finding(session, language),
+            Style::default()
+                .fg(reason_color(reason))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(""),
+    ];
 
-// Plain-text detail sections get heading/bullet styling without changing the copyable text.
-fn styled_detail_text(text: &str, reason: &str) -> Vec<Line<'static>> {
-    let mut after_problem_heading = false;
-    text.lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            if DETAIL_HEADINGS.contains(&trimmed) {
-                after_problem_heading = matches!(trimmed, "What's going on" | "现在的问题");
-                return Line::styled(
-                    line.to_string(),
+    if app.raw_report_expanded {
+        lines.push(theme::section_heading(app.t("tui.numbers"), width));
+        let lw = theme::aligned_label_width(
+            &[
+                app.t("tui.health_3"),
+                app.t("tui.context_2"),
+                app.t("tui.ui.cache_hit"),
+            ],
+            12,
+        );
+        lines.push(theme::bar_row(
+            app.t("tui.health_3"),
+            lw,
+            (f64::from(session.health) / 100.0).clamp(0.0, 1.0),
+            bar_w,
+            health_color(session.health),
+            format!("{}/100", session.health),
+            Some(format!(
+                "{} {}  ·  {} {}",
+                app.t("tui.cost_4"),
+                format_compact_cost(session.metrics.cost_estimated),
+                app.t("tui.time_2"),
+                format_duration(session.metrics.duration_sec),
+            )),
+        ));
+        lines.push(theme::bar_row(
+            app.t("tui.context_2"),
+            lw,
+            (context.utilization_pct / 100.0).clamp(0.0, 1.0),
+            bar_w,
+            risk_color(&context.risk_level),
+            format_context_pct(context.utilization_pct),
+            Some(i18n::risk_label(&context.risk_level, language).to_string()),
+        ));
+        if let Some(hit) = theme::cache_hit_ratio(session) {
+            lines.push(theme::bar_row(
+                app.t("tui.ui.cache_hit"),
+                lw,
+                hit,
+                bar_w,
+                theme::cache_hit_color(hit),
+                format!("{:.0}%", hit * 100.0),
+                (session.metrics.cache_bust_events > 0).then(|| {
+                    format!(
+                        "{} {}",
+                        session.metrics.cache_bust_events,
+                        app.t("tui.ui.cache_busts")
+                    )
+                }),
+            ));
+        }
+        lines.push(Line::styled(
+            health_explanation(session, language),
+            theme::style_subtle(),
+        ));
+        lines.push(Line::raw(""));
+    }
+
+    lines.push(theme::section_heading(app.t("tui.what_we_saw"), width));
+    for (bullet_color, item) in styled_explorer_evidence(session, language) {
+        lines.push(Line::from(vec![
+            Span::styled("• ", Style::default().fg(bullet_color)),
+            Span::raw(item),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(app.t("tui.what_to_do"), width));
+    lines.push(Line::raw(explorer_recommendation(session, language)));
+
+    if app.raw_report_expanded {
+        let audit = session_cost_audit(session);
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(
+            app.t("tui.how_complete_this_is"),
+            width,
+        ));
+        lines.push(Line::from(vec![
+            Span::styled(
+                i18n::capability_label(session_capability(session), language),
+                theme::style_bold(),
+            ),
+            Span::styled(" · ", theme::style_muted()),
+            Span::styled(
+                i18n::inspect_reason_label(reason, language),
+                Style::default().fg(reason_color(reason)),
+            ),
+            Span::styled(" · ", theme::style_muted()),
+            Span::styled(
+                i18n::pricing_status_label(&audit.pricing_status, language),
+                theme::style_subtle(),
+            ),
+        ]));
+        lines.push(Line::styled(
+            format!(
+                "{}: {} · {}: {} · {}: {} · {}: {}",
+                text(language, "tui.tokens"),
+                i18n::provenance_label(&session.metrics.provenance.tokens, language),
+                text(language, "tui.time"),
+                i18n::provenance_label(&session.metrics.provenance.duration, language),
+                text(language, "tui.tool_results"),
+                i18n::provenance_label(&session.metrics.provenance.tool_results, language),
+                text(language, "tui.cost_2"),
+                i18n::provenance_label(&session.metrics.provenance.cost, language)
+            ),
+            theme::style_muted(),
+        ));
+    } else {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            app.t("tui.e_full_report_y_copy_safe_summary"),
+            theme::style_muted(),
+        ));
+    }
+    lines
+}
+
+fn detail_context_lines(session: &Session, language: Language, width: u16) -> Vec<Line<'static>> {
+    let value = &session.diagnostics.context_utilization;
+    let risk_col = risk_color(&value.risk_level);
+    let bar_w = (width as usize / 3).clamp(12, 24);
+    let source_tag = if value.measurement == "measured_peak_tokens" {
+        text(language, "tui.ui.measured_peak")
+    } else {
+        text(language, "tui.ui.estimated_source")
+    };
+    let window_tokens =
+        (value.estimated_total + value.available_for_task).max(value.estimated_total);
+    let mut lines = vec![
+        theme::section_heading(text(language, "tui.context_2"), width),
+        theme::bar_row(
+            text(language, "tui.used"),
+            10,
+            (value.utilization_pct / 100.0).clamp(0.0, 1.0),
+            bar_w,
+            risk_col,
+            format_context_pct(value.utilization_pct),
+            Some(if window_tokens > 0 {
+                format!(
+                    "{} · {} · {source_tag}",
+                    i18n::risk_label(&value.risk_level, language),
+                    format_tokens(window_tokens as i64)
+                )
+            } else {
+                format!(
+                    "{} · {source_tag}",
+                    i18n::risk_label(&value.risk_level, language)
+                )
+            }),
+        ),
+        Line::raw(""),
+    ];
+    let raw = explorer_detail_context(session, language);
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed == text(language, "tui.what_s_taking_space")
+            || trimmed == text(language, "tui.did_it_compact")
+        {
+            lines.push(theme::section_heading(trimmed, width));
+        } else if let Some(rest) = trimmed.strip_prefix("• ") {
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::WARN)),
+                Span::raw(rest.to_string()),
+            ]));
+        } else {
+            lines.push(Line::raw(line.to_string()));
+        }
+    }
+    lines
+}
+
+fn detail_files_lines(app: &App, session: &Session, width: u16) -> Vec<Line<'static>> {
+    let language = app.language;
+    let meta = app.file_meta(session);
+    let modified = meta
+        .modified
+        .map(format_modified)
+        .unwrap_or_else(|| text(language, "tui.unknown").to_string());
+    let lw = theme::aligned_label_width(
+        &[
+            text(language, "tui.size"),
+            text(language, "tui.last_changed"),
+        ],
+        KV_LABEL_MAX,
+    );
+    let bar_w = (width as usize / 4).clamp(8, 16);
+
+    let mut lines = vec![
+        theme::section_heading(text(language, "tui.session_file"), width),
+        Line::styled(session.path.clone(), theme::style_subtle()),
+        Line::styled(session.cwd.clone(), theme::style_muted()),
+        Line::raw(""),
+        theme::kv_line(
+            text(language, "tui.size"),
+            lw,
+            format_bytes(meta.size),
+            theme::style_bold(),
+        ),
+        theme::kv_line(
+            text(language, "tui.last_changed"),
+            lw,
+            modified,
+            theme::style_subtle(),
+        ),
+    ];
+
+    if !session.diagnostics.file_inefficiencies.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(theme::section_heading(
+            text(language, "tui.ui.file_inefficiencies"),
+            width,
+        ));
+        for item in &session.diagnostics.file_inefficiencies {
+            lines.push(Line::from(vec![
+                Span::styled("• ", Style::default().fg(theme::WARN)),
+                Span::styled(
+                    format!("{} ", item.kind),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
-                );
-            }
-            if after_problem_heading && !trimmed.is_empty() {
-                after_problem_heading = false;
-                return Line::styled(
-                    line.to_string(),
+                ),
+                Span::raw(format!("{} ({}x)", item.target, item.count)),
+            ]));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.files_it_touched"),
+        width,
+    ));
+    let mut files = session.metrics.file_usage.iter().collect::<Vec<_>>();
+    files.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    if files.is_empty() {
+        lines.push(Line::styled(
+            text(language, "tui.none_observed"),
+            theme::style_subtle(),
+        ));
+    } else {
+        let max_cnt = (*files[0].1).max(1) as f64;
+        for (path, count) in files.iter().take(30) {
+            let mut spans = vec![Span::styled(
+                format!("{count:>4}  "),
+                theme::style_accent_bold(),
+            )];
+            spans.extend(theme::bar_spans(
+                **count as f64 / max_cnt,
+                bar_w.min(10),
+                if **count >= 5 {
+                    theme::WARN
+                } else {
+                    theme::ACCENT
+                },
+            ));
+            spans.push(Span::raw(format!("  {path}")));
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(theme::section_heading(
+        text(language, "tui.possible_repeated_reads"),
+        width,
+    ));
+    let repeated: Vec<_> = files
+        .into_iter()
+        .filter(|(_, count)| **count >= 3)
+        .take(10)
+        .collect();
+    if repeated.is_empty() {
+        lines.push(Line::styled(
+            text(language, "tui.no_file_appeared_3_or_more_times"),
+            theme::style_subtle(),
+        ));
+    } else {
+        for (path, count) in repeated {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{count:>4}  "),
                     Style::default()
-                        .fg(reason_color(reason))
+                        .fg(theme::WARN)
                         .add_modifier(Modifier::BOLD),
-                );
-            }
-            if let Some(rest) = trimmed.strip_prefix("• ") {
-                return Line::from(vec![
-                    Span::styled("• ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(rest.to_string()),
-                ]);
-            }
-            if trimmed.starts_with("e ") && trimmed.contains(" · y ") {
-                return Line::styled(line.to_string(), Style::default().fg(Color::DarkGray));
-            }
-            Line::raw(line.to_string())
-        })
-        .collect()
+                ),
+                Span::raw(path.clone()),
+            ]));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        text(language, "tui.this_count_comes_from_file_paths_in"),
+        theme::style_muted(),
+    ));
+    lines
 }
 
 fn render_detail_sidebar(frame: &mut Frame<'_>, app: &App, session: &Session, area: Rect) {
     let audit = session_cost_audit(session);
-    let text = vec![
-        Line::styled(
+    let context = &session.diagnostics.context_utilization;
+    let bar_w = (area.width as usize / 3).clamp(8, 12);
+    let mut text = vec![
+        theme::section_heading(
             app.t("tui.session_at_a_glance"),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            area.width.saturating_sub(3),
         ),
         Line::raw(""),
         sidebar_field(
@@ -1652,36 +3058,61 @@ fn render_detail_sidebar(frame: &mut Frame<'_>, app: &App, session: &Session, ar
             display_session_source(session),
             Style::default(),
         ),
+    ];
+    if !session.metrics.provider.is_empty() {
+        text.push(sidebar_field(
+            app.t("tui.ui.provider"),
+            session.metrics.provider.clone(),
+            theme::style_subtle(),
+        ));
+    }
+    text.extend([
         sidebar_field(
             app.t("tui.model"),
             session.metrics.model_used.clone(),
             Style::default(),
         ),
-        sidebar_field(
+        theme::bar_row(
             app.t("tui.health_3"),
+            9,
+            (f64::from(session.health) / 100.0).clamp(0.0, 1.0),
+            bar_w,
+            health_color(session.health),
             session.health.to_string(),
-            Style::default()
-                .fg(health_color(session.health))
-                .add_modifier(Modifier::BOLD),
+            None,
         ),
-        sidebar_field(
+        theme::bar_row(
             app.t("tui.context_2"),
+            9,
+            (context.utilization_pct / 100.0).clamp(0.0, 1.0),
+            bar_w,
+            risk_color(&context.risk_level),
             format!(
                 "{} ({})",
-                format_context_pct(session.diagnostics.context_utilization.utilization_pct),
-                i18n::risk_label(
-                    &session.diagnostics.context_utilization.risk_level,
-                    app.language,
-                )
+                format_context_pct(context.utilization_pct),
+                i18n::risk_label(&context.risk_level, app.language)
             ),
-            Style::default().fg(risk_color(
-                &session.diagnostics.context_utilization.risk_level,
-            )),
+            None,
         ),
+    ]);
+    if let Some(hit) = theme::cache_hit_ratio(session) {
+        text.push(theme::bar_row(
+            app.t("tui.ui.cache_hit"),
+            9,
+            hit,
+            bar_w,
+            theme::cache_hit_color(hit),
+            format!("{:.0}%", hit * 100.0),
+            None,
+        ));
+    }
+    text.extend([
         sidebar_field(
             app.t("tui.spend"),
             format_compact_cost(session.metrics.cost_estimated),
-            Style::default().fg(cost_color(session.metrics.cost_estimated)),
+            Style::default()
+                .fg(cost_color(session.metrics.cost_estimated))
+                .add_modifier(Modifier::BOLD),
         ),
         sidebar_field(
             app.t("tui.time_2"),
@@ -1697,47 +3128,80 @@ fn render_detail_sidebar(frame: &mut Frame<'_>, app: &App, session: &Session, ar
                 app.t("tui.failed")
             ),
             if session.metrics.tool_calls_fail > 0 {
-                Style::default().fg(Color::LightRed)
+                Style::default().fg(theme::CRIT)
             } else {
                 Style::default()
             },
         ),
+    ]);
+    if theme::session_security_signal_count(session) > 0 {
+        let secret_total = theme::session_secret_count(session);
+        text.push(Line::raw(""));
+        text.push(theme::section_heading(
+            app.t("tui.ui.security_alerts"),
+            area.width.saturating_sub(3),
+        ));
+        if secret_total > 0 {
+            text.push(Line::styled(
+                format!("⚑ {secret_total} {}", app.t("tui.ui.secrets_redacted_note")),
+                Style::default()
+                    .fg(theme::CRIT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        for sig in session.diagnostics.risk_signals.iter().take(2) {
+            text.push(Line::styled(
+                format!("• {} ({}x)", sig.kind, sig.count),
+                Style::default().fg(theme::CRIT),
+            ));
+        }
+    }
+    text.extend([
         Line::raw(""),
-        Line::styled(app.t("tui.data_quality"), Style::default().fg(Color::Cyan)),
+        theme::section_heading(app.t("tui.data_quality"), area.width.saturating_sub(3)),
         Line::raw(i18n::capability_label(audit.capability, app.language)),
-        Line::raw(i18n::pricing_status_label(
-            &audit.pricing_status,
-            app.language,
-        )),
-        Line::raw(format!(
-            "{}: {}",
-            app.t("tui.tokens_2"),
-            i18n::provenance_label(&session.metrics.provenance.tokens, app.language)
-        )),
-        Line::raw(format!(
-            "{}: {}",
-            app.t("tui.time_2"),
-            i18n::provenance_label(&session.metrics.provenance.duration, app.language)
-        )),
-        Line::raw(format!(
-            "{}: {}",
-            app.t("tui.tool_results_2"),
-            i18n::provenance_label(&session.metrics.provenance.tool_results, app.language)
-        )),
+        Line::styled(
+            i18n::pricing_status_label(&audit.pricing_status, app.language),
+            theme::style_subtle(),
+        ),
+        Line::styled(
+            format!(
+                "{}: {}",
+                app.t("tui.tokens_2"),
+                i18n::provenance_label(&session.metrics.provenance.tokens, app.language)
+            ),
+            theme::style_muted(),
+        ),
+        Line::styled(
+            format!(
+                "{}: {}",
+                app.t("tui.time_2"),
+                i18n::provenance_label(&session.metrics.provenance.duration, app.language)
+            ),
+            theme::style_muted(),
+        ),
+        Line::styled(
+            format!(
+                "{}: {}",
+                app.t("tui.tool_results_2"),
+                i18n::provenance_label(&session.metrics.provenance.tool_results, app.language)
+            ),
+            theme::style_muted(),
+        ),
         Line::raw(""),
-        Line::styled(app.t("tui.workspace"), Style::default().fg(Color::Cyan)),
+        theme::section_heading(app.t("tui.workspace"), area.width.saturating_sub(3)),
         Line::styled(
             if session.cwd.is_empty() {
                 resolve_project(session).root
             } else {
                 session.cwd.clone()
             },
-            Style::default().fg(Color::Gray),
+            theme::style_subtle(),
         ),
         Line::raw(""),
-        Line::styled(app.t("tui.session_file"), Style::default().fg(Color::Cyan)),
-        Line::styled(session.path.clone(), Style::default().fg(Color::Gray)),
-    ];
+        theme::section_heading(app.t("tui.session_file"), area.width.saturating_sub(3)),
+        Line::styled(session.path.clone(), theme::style_subtle()),
+    ]);
     frame.render_widget(
         Paragraph::new(text)
             .block(left_rule().padding(ratatui::widgets::Padding::left(2)))
@@ -1815,14 +3279,14 @@ fn render_explorer_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     let rect = centered_rect(
         area,
-        76.min(area.width.saturating_sub(4)),
+        78.min(area.width.saturating_sub(4)),
         // Content rows + 2 border rows, so overlays never carry empty tails.
         match app.explorer_overlay {
             ExplorerOverlay::ViewPicker => VIEW_CHOICES.len() as u16 + 6,
             ExplorerOverlay::Filter => 13,
             ExplorerOverlay::Command => app.command_choices().len().max(1) as u16 + 6,
             ExplorerOverlay::ProjectPicker | ExplorerOverlay::SourcePicker => 20,
-            ExplorerOverlay::Help => 12,
+            ExplorerOverlay::Help => 13,
             ExplorerOverlay::None => 0,
         }
         .min(area.height.saturating_sub(4)),
@@ -1872,98 +3336,125 @@ fn render_explorer_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_view_picker(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut lines = vec![
-        Line::styled(
-            app.t("tui.switch_view"),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
+        theme::section_heading(app.t("tui.switch_view"), area.width),
         Line::raw(""),
     ];
     for (index, view) in VIEW_CHOICES.iter().enumerate() {
-        lines.push(overlay_row(
+        let active_dot = if *view == app.explorer_view {
+            "● "
+        } else {
+            "  "
+        };
+        let label = format!(
+            "[{}] {active_dot}{}",
+            index + 1,
+            i18n::explorer_view_label(*view, app.language)
+        );
+        lines.push(overlay_row_width(
             index == app.overlay_selected,
-            i18n::explorer_view_label(*view, app.language),
+            &label,
             i18n::explorer_view_description(*view, app.language),
+            24,
         ));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
         app.t("tui.select_enter_open_esc_close"),
-        Style::default().fg(Color::Gray),
+        theme::style_subtle(),
     ));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_filter_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let any = app.t("tui.any");
-    let health = if app.health_filter.is_empty() {
-        any.to_string()
-    } else {
-        app.health_filter.clone()
-    };
     let rows = [
-        (app.t("tui.health_3"), health),
+        (
+            app.t("tui.health_3"),
+            if app.health_filter.is_empty() {
+                (any.to_string(), false)
+            } else {
+                (app.health_filter.clone(), true)
+            },
+        ),
         (
             app.t("tui.source"),
             if app.source_filter.is_empty() {
-                any.to_string()
+                (any.to_string(), false)
             } else {
-                app.source_filter.clone()
+                (app.source_filter.clone(), true)
             },
         ),
         (
             app.t("tui.project"),
             if active_project_filter_label(app).is_empty() {
-                any.to_string()
+                (any.to_string(), false)
             } else {
-                active_project_filter_label(app)
+                (active_project_filter_label(app), true)
             },
         ),
         (
             app.t("tui.when"),
-            range_label(app.range_filter, app.language).to_string(),
+            (
+                range_label(app.range_filter, app.language).to_string(),
+                app.range_filter != TimeRange::All,
+            ),
         ),
         (
             app.t("tui.context_risk"),
             if app.issue_filter == "context" {
-                app.t("tui.warning_and_critical").to_string()
+                (app.t("tui.warning_and_critical").to_string(), true)
             } else {
-                any.to_string()
+                (any.to_string(), false)
             },
         ),
         (
             app.t("tui.reset_all"),
-            active_filter_summary(app, app.language),
+            (active_filter_summary(app, app.language), app.has_filters()),
         ),
     ];
     let mut lines = vec![
-        Line::styled(
-            app.t("tui.filter_sessions"),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
+        theme::section_heading(app.t("tui.filter_sessions"), area.width),
         Line::raw(""),
     ];
-    for (index, (label, value)) in rows.iter().enumerate() {
-        lines.push(overlay_row(index == app.overlay_selected, label, value));
+    for (index, (label, (value, active))) in rows.iter().enumerate() {
+        let selected = index == app.overlay_selected;
+        if selected {
+            lines.push(overlay_row(true, label, value));
+        } else {
+            let val_style = if *active {
+                Style::default()
+                    .fg(theme::WARN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme::style_muted()
+            };
+            lines.push(Line::from(vec![
+                Span::raw(format!("  {}", pad_display_width(label, 20))),
+                Span::styled(format!("  {value} "), val_style),
+            ]));
+        }
     }
     lines.push(Line::raw(""));
-    lines.push(Line::raw(format!(
-        "{} {}",
-        app.filtered.len(),
-        app.t("tui.matching_sessions")
-    )));
+    lines.push(Line::from(vec![
+        Span::styled(app.filtered.len().to_string(), theme::style_accent_bold()),
+        Span::styled(
+            format!(" {}", app.t("tui.matching_sessions")),
+            theme::style_subtle(),
+        ),
+    ]));
     lines.push(Line::styled(
         app.t("tui.field_enter_change_x_clear_esc_close"),
-        Style::default().fg(Color::Gray),
+        theme::style_muted(),
     ));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_command_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut lines = vec![
-        Line::styled(
-            format!("> {}▏", app.input),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
+        Line::from(vec![
+            Span::styled("> ", theme::style_accent_bold()),
+            Span::styled(format!("{}▏", app.input), theme::style_bold()),
+        ]),
         Line::raw(""),
     ];
     let choices = app.command_choices();
@@ -1976,63 +3467,63 @@ fn render_command_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
     }
     if choices.is_empty() {
-        lines.push(Line::styled(
-            app.t("tui.no_matches"),
-            Style::default().fg(Color::DarkGray),
-        ));
+        lines.push(Line::styled(app.t("tui.no_matches"), theme::style_muted()));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
         app.t("tui.select_enter_run_esc_close"),
-        Style::default().fg(Color::Gray),
+        theme::style_subtle(),
     ));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let heading = |text: &str| {
-        Line::styled(
-            text.to_string(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
     let row = |pairs: &[(&str, &str)]| {
         let mut spans = Vec::new();
         for (key, label) in pairs {
             spans.push(Span::styled(
-                format!("{:>8} ", key),
+                format!("{:>9} ", key),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme::WARN)
                     .add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::raw(pad_display_width(label, 22)));
+            spans.push(Span::raw(pad_display_width(label, 23)));
         }
         Line::from(spans)
     };
-    let mut lines = vec![heading(app.t("tui.keys")), Line::raw("")];
+    let mut lines = vec![
+        theme::section_heading(app.t("tui.keys"), area.width),
+        Line::raw(""),
+    ];
     if app.explorer_detail.is_some() {
         lines.push(row(&[
             ("j/k", app.t("tui.prev_next_session")),
+            ("1-4/Tab", app.t("tui.ui.switch_tabs")),
+        ]));
+        lines.push(row(&[
             ("←/→", app.t("tui.sections")),
-        ]));
-        lines.push(row(&[
             ("↑/↓", app.t("tui.scroll")),
-            ("e", app.t("tui.full_report")),
         ]));
         lines.push(row(&[
+            ("e", app.t("tui.full_report")),
             ("y", app.t("tui.copy_safe_summary")),
+        ]));
+        lines.push(row(&[
+            ("g/Home", app.t("tui.ui.jump_top_bottom")),
             ("L", app.t("tui.language")),
         ]));
     } else {
         lines.push(row(&[
-            ("↑/↓", app.t("tui.select")),
+            ("↑/↓/j/k", app.t("tui.select")),
             ("Enter", app.t("tui.open")),
         ]));
         lines.push(row(&[
-            ("Space", app.t("tui.mark_to_compare")),
-            ("d", app.t("tui.compare")),
+            ("1-8/Tab", app.t("tui.ui.switch_views_hint")),
+            ("g/G", app.t("tui.ui.jump_top_bottom")),
+        ]));
+        lines.push(row(&[
+            ("PgDn/J/K", app.t("tui.ui.scroll_preview")),
+            ("Space/d", app.t("tui.compare")),
         ]));
         lines.push(row(&[
             ("D", app.t("tui.previous_run")),
@@ -2106,14 +3597,75 @@ pub(super) struct ProjectTotals {
 fn explorer_row_spans(
     app: &App,
     session: &Session,
-    marker: &str,
+    selected: bool,
+    focused: bool,
+    pinned: bool,
     width: u16,
     project_totals: Option<&std::collections::HashMap<String, ProjectTotals>>,
 ) -> Vec<Span<'static>> {
     let name_width = (width as usize)
         .saturating_sub(ROW_VALUE_WIDTH + 12)
         .max(10);
-    let muted = Style::default().fg(Color::DarkGray);
+    let muted = theme::style_muted();
+    let sel_bg = if focused { theme::ACCENT } else { theme::MUTED };
+    let sel_style = Style::default()
+        .fg(Color::Black)
+        .bg(sel_bg)
+        .add_modifier(Modifier::BOLD);
+    let marker_span = if selected {
+        Span::styled(if pinned { "◆ " } else { "▌ " }, sel_style)
+    } else if pinned {
+        Span::styled("◆ ", theme::style_accent_bold())
+    } else {
+        Span::raw("  ")
+    };
+    // 选中行保留健康度语义色彩徽章，同时维持与 motion.rs wipe_selection 一致的高亮条
+    let health_span = if selected {
+        Span::styled(
+            format!("{:>4} ", session.health),
+            Style::default()
+                .fg(Color::Black)
+                .bg(health_color(session.health))
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!("{:>4} ", session.health),
+            Style::default()
+                .fg(health_color(session.health))
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+
+    if app.explorer_view == ExplorerView::Projects {
+        let totals = project_totals
+            .and_then(|totals| totals.get(&resolve_project(session).id))
+            .cloned()
+            .unwrap_or_default();
+        let (count, cost) = (totals.count, totals.cost);
+        let runs = format!("{count} {}", app.t("tui.runs"));
+        let label_text = pad_display_width(&totals.label, name_width.saturating_sub(10).max(8));
+        let runs_text = format!("{}  ", pad_left_display_width(&runs, 8));
+        let cost_text = pad_display_width(&format_compact_cost(cost), ROW_VALUE_WIDTH);
+        return if selected {
+            vec![
+                marker_span,
+                Span::styled(label_text, sel_style),
+                Span::styled(runs_text, sel_style),
+                Span::styled(cost_text, sel_style),
+                health_span,
+            ]
+        } else {
+            vec![
+                marker_span,
+                Span::styled(label_text, theme::style_bold()),
+                Span::styled(runs_text, muted),
+                Span::styled(cost_text, Style::default().fg(cost_color(cost))),
+                health_span,
+            ]
+        };
+    }
+
     let (value, value_style) = match app.explorer_view {
         ExplorerView::Attention => {
             let reason = inspect_reason(session);
@@ -2121,33 +3673,6 @@ fn explorer_row_spans(
                 i18n::inspect_reason_label(reason, app.language).to_string(),
                 Style::default().fg(reason_color(reason)),
             )
-        }
-        ExplorerView::Projects => {
-            let totals = project_totals
-                .and_then(|totals| totals.get(&resolve_project(session).id))
-                .cloned()
-                .unwrap_or_default();
-            let (count, cost) = (totals.count, totals.cost);
-            let runs = format!("{count} {}", app.t("tui.runs"));
-            return vec![
-                Span::raw(format!("{marker} ")),
-                Span::styled(
-                    pad_display_width(&totals.label, name_width.saturating_sub(10)),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{}  ", pad_left_display_width(&runs, 8)), muted),
-                Span::styled(
-                    pad_display_width(&format_compact_cost(cost), ROW_VALUE_WIDTH),
-                    Style::default().fg(cost_color(cost)),
-                ),
-                Span::styled(
-                    format!("{:>4}", session.health),
-                    Style::default()
-                        .fg(health_color(session.health))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-            ];
         }
         ExplorerView::Context => {
             let context = &session.diagnostics.context_utilization;
@@ -2168,26 +3693,33 @@ fn explorer_row_spans(
                 app.t("tui.failed_2")
             ),
             if session.metrics.tool_calls_fail > 0 {
-                Style::default().fg(Color::LightRed)
+                Style::default().fg(theme::CRIT)
             } else {
                 muted
             },
         ),
         ExplorerView::Recent | ExplorerView::All => (display_session_source(session), muted),
+        ExplorerView::Projects => unreachable!(),
     };
-    vec![
-        Span::raw(format!("{marker} ")),
-        Span::raw(pad_display_width(&session.name, name_width)),
-        Span::raw("  "),
-        Span::styled(pad_display_width(&value, ROW_VALUE_WIDTH), value_style),
-        Span::styled(
-            format!("{:>4}", session.health),
-            Style::default()
-                .fg(health_color(session.health))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-    ]
+    let name_text = pad_display_width(&session.name, name_width);
+    let value_text = pad_display_width(&value, ROW_VALUE_WIDTH);
+    if selected {
+        vec![
+            marker_span,
+            Span::styled(name_text, sel_style),
+            Span::styled("  ", sel_style),
+            Span::styled(value_text, sel_style),
+            health_span,
+        ]
+    } else {
+        vec![
+            marker_span,
+            Span::raw(name_text),
+            Span::raw("  "),
+            Span::styled(value_text, value_style),
+            health_span,
+        ]
+    }
 }
 
 // Footer hints are "key label" pairs separated by two spaces; keys render bold cyan.
@@ -2256,38 +3788,6 @@ fn kv_block(rows: &[(&str, String)]) -> String {
         .join("\n")
 }
 
-/// Two `label value` pairs per line; both columns align across lines.
-fn kv_grid(rows: &[(&str, String)]) -> String {
-    let label_width = rows
-        .iter()
-        .map(|(label, _)| unicode_width::UnicodeWidthStr::width(*label))
-        .max()
-        .unwrap_or(0);
-    let cell_width = label_width
-        + 2
-        + rows
-            .iter()
-            .map(|(_, value)| unicode_width::UnicodeWidthStr::width(value.as_str()))
-            .max()
-            .unwrap_or(0);
-    rows.chunks(2)
-        .map(|pair| {
-            pair.iter()
-                .map(|(label, value)| {
-                    pad_display_width(
-                        &format!("{}  {value}", pad_display_width(label, label_width)),
-                        cell_width,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("    ")
-                .trim_end()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Human-readable local time for file metadata.
 fn format_modified(time: std::time::SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(time)
@@ -2297,121 +3797,31 @@ fn format_modified(time: std::time::SystemTime) -> String {
 
 fn sidebar_field(label: &str, value: String, style: Style) -> Line<'static> {
     Line::from(vec![
-        Span::styled(
-            pad_display_width(label, 9),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(pad_display_width(label, 9), theme::style_muted()),
         Span::styled(value, style),
-    ])
-}
-
-fn preview_field(label: &str, value: String) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            pad_display_width(label, 9),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::raw(value),
     ])
 }
 
 fn reason_color(reason: &str) -> Color {
     match reason {
-        "critical" | "failures" => Color::LightRed,
-        "anomaly" | "loops" => Color::Yellow,
-        "cost" => Color::Magenta,
-        "latency" => Color::LightBlue,
-        _ => Color::DarkGray,
+        "critical" | "failures" => theme::CRIT,
+        "anomaly" | "loops" => theme::WARN,
+        "cost" => theme::COST_HIGH,
+        "latency" => theme::LATENCY,
+        _ => theme::MUTED,
     }
 }
 
 fn cost_color(cost: f64) -> Color {
     if cost >= 50.0 {
-        Color::LightRed
+        theme::CRIT
     } else if cost >= 10.0 {
-        Color::Yellow
+        theme::WARN
     } else if cost >= 1.0 {
         Color::White
     } else {
-        Color::DarkGray
+        theme::MUTED
     }
-}
-
-fn explorer_list_title(app: &App, indices: &[usize]) -> String {
-    if app.explorer_view == ExplorerView::Attention {
-        let urgent = indices
-            .iter()
-            .filter(|index| attention_priority(&app.sessions[**index]) == 1)
-            .count();
-        let slow = indices
-            .iter()
-            .filter(|index| inspect_reason(&app.sessions[**index]) == "latency")
-            .count();
-        let costly = indices
-            .iter()
-            .filter(|index| inspect_reason(&app.sessions[**index]) == "cost")
-            .count();
-        return format!(
-            "{} ({}) · {} {} · {} {} · {} {}",
-            i18n::explorer_list_title(app.explorer_view, app.language),
-            indices.len(),
-            urgent,
-            app.t("tui.urgent"),
-            slow,
-            app.t("tui.slow"),
-            costly,
-            app.t("tui.costly")
-        );
-    }
-    format!(
-        "{} ({})",
-        i18n::explorer_list_title(app.explorer_view, app.language),
-        indices.len()
-    )
-}
-
-fn detail_summary(session: &Session, language: Language) -> String {
-    let evidence = explorer_evidence(session, language)
-        .into_iter()
-        .map(|item| format!("• {item}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let audit = session_cost_audit(session);
-    let completeness = format!(
-        "{} · {} · {}\n{}: {} · {}: {} · {}: {} · {}: {}",
-        i18n::capability_label(session_capability(session), language),
-        i18n::inspect_reason_label(inspect_reason(session), language),
-        i18n::pricing_status_label(&audit.pricing_status, language),
-        text(language, "tui.tokens"),
-        i18n::provenance_label(&session.metrics.provenance.tokens, language),
-        text(language, "tui.time"),
-        i18n::provenance_label(&session.metrics.provenance.duration, language),
-        text(language, "tui.tool_results"),
-        i18n::provenance_label(&session.metrics.provenance.tool_results, language),
-        text(language, "tui.cost_2"),
-        i18n::provenance_label(&session.metrics.provenance.cost, language)
-    );
-    format!(
-        "{}\n{}\n\n{}\n{}={}  {}={}  {}={}  {}={}\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}\n{}",
-        text(language, "tui.what_s_going_on"),
-        primary_finding(session, language),
-        text(language, "tui.numbers"),
-        text(language, "tui.health_2"),
-        session.health,
-        text(language, "tui.context"),
-        format_context_pct(session.diagnostics.context_utilization.utilization_pct),
-        text(language, "tui.cost_3"),
-        format_compact_cost(session.metrics.cost_estimated),
-        text(language, "tui.time"),
-        format_duration(session.metrics.duration_sec),
-        health_explanation(session, language),
-        text(language, "tui.what_we_saw"),
-        evidence,
-        text(language, "tui.what_to_do"),
-        explorer_recommendation(session, language),
-        text(language, "tui.how_complete_this_is"),
-        completeness
-    )
 }
 
 fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, area: Rect) {
@@ -2428,7 +3838,7 @@ fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, ar
     let compact = area.width < 90;
     let time_width = 14;
     let kind_width = if compact { 10 } else { 14 };
-    let status_width = if compact { 8 } else { 12 };
+    let status_width = if compact { 10 } else { 14 };
     let fixed = time_width + kind_width + status_width + 12;
     let name_width = area.width.saturating_sub(fixed).max(18) as usize;
     let constraints = if compact {
@@ -2448,6 +3858,7 @@ fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, ar
         ]
     };
     let steps = &session.diagnostics.steps;
+    let visible_rows = area.height.saturating_sub(4) as usize;
     let start = (app.scroll as usize).min(steps.len());
     let mut previous_day = start
         .checked_sub(1)
@@ -2456,17 +3867,23 @@ fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, ar
     let rows = steps
         .iter()
         .skip(start)
-        .take(area.height.saturating_sub(4) as usize)
+        .take(visible_rows)
         .map(|step| {
             let name = short(&step.name, name_width);
-            let status = Cell::from(localized_step_status(&step.status, app.language))
-                .style(step_status_style(&step.status));
+            let status = Cell::from(format!(
+                "{} {}",
+                step_status_icon(&step.status),
+                localized_step_status(&step.status, app.language)
+            ))
+            .style(step_status_style(&step.status));
             let kind = localized_step_kind(&step.kind, app.language);
+            let duration = Cell::from(format_duration(step.duration_sec))
+                .style(Style::default().fg(theme::duration_color(step.duration_sec)));
             if compact {
                 Row::new(vec![
-                    Cell::from(kind),
+                    Cell::from(kind).style(theme::style_subtle()),
                     Cell::from(name),
-                    Cell::from(format_duration(step.duration_sec)),
+                    duration,
                     status,
                 ])
             } else {
@@ -2484,10 +3901,10 @@ fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, ar
                     None => short(&step.started_at, time_width as usize),
                 };
                 Row::new(vec![
-                    Cell::from(started),
-                    Cell::from(kind),
+                    Cell::from(started).style(theme::style_muted()),
+                    Cell::from(kind).style(theme::style_subtle()),
                     Cell::from(name),
-                    Cell::from(format_duration(step.duration_sec)),
+                    duration,
                     status,
                 ])
             }
@@ -2509,30 +3926,25 @@ fn render_timeline_table(frame: &mut Frame<'_>, app: &App, session: &Session, ar
             app.t("tui.result"),
         ])
     }
-    .style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )
+    .style(theme::style_accent_bold())
     .bottom_margin(1);
+    let end = (start + rows.len()).min(steps.len());
+    let range_suffix = if steps.len() > visible_rows && !rows.is_empty() {
+        format!(" · {}–{}/{}", start + 1, end, steps.len())
+    } else {
+        String::new()
+    };
     let title = format!(
-        "{} · {} {}",
+        "▎ {} · {} {}{range_suffix}",
         app.t("tui.what_happened"),
-        session.diagnostics.steps.len(),
+        steps.len(),
         app.t("tui.steps")
     );
     frame.render_widget(
         Table::new(rows, constraints)
             .header(header)
             .column_spacing(2)
-            .block(
-                Block::default().title(Line::styled(
-                    title,
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ),
+            .block(Block::default().title(Line::styled(title, theme::style_accent_bold()))),
         area,
     );
 }
@@ -2543,11 +3955,24 @@ fn step_local_time(value: &str) -> Option<chrono::DateTime<chrono::Local>> {
         .map(|time| time.with_timezone(&chrono::Local))
 }
 
+fn step_status_icon(status: &str) -> &'static str {
+    match status {
+        "error" | "failed" | "fail" => "✗",
+        "ok" | "success" => "✓",
+        "missing" => "○",
+        "truncated" => "…",
+        _ => "·",
+    }
+}
+
 fn step_status_style(status: &str) -> Style {
     match status {
-        "error" | "failed" | "fail" => Style::default().fg(Color::Red),
-        "ok" | "success" => Style::default().fg(Color::Green),
-        _ => Style::default(),
+        "error" | "failed" | "fail" => Style::default()
+            .fg(theme::CRIT)
+            .add_modifier(Modifier::BOLD),
+        "ok" | "success" => Style::default().fg(theme::OK),
+        "missing" | "truncated" => Style::default().fg(theme::WARN),
+        _ => theme::style_muted(),
     }
 }
 
@@ -2668,56 +4093,6 @@ fn health_explanation(session: &Session, language: Language) -> String {
     }
 }
 
-fn detail_files(app: &App, session: &Session) -> String {
-    let language = app.language;
-    let meta = app.file_meta(session);
-    let size = meta.size;
-    let modified = meta
-        .modified
-        .map(format_modified)
-        .unwrap_or_else(|| text(language, "tui.unknown").to_string());
-    let mut files = session.metrics.file_usage.iter().collect::<Vec<_>>();
-    files.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-    let accessed = files
-        .into_iter()
-        .take(30)
-        .map(|(path, count)| format!("{count:>4}  {path}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let repeated = session
-        .metrics
-        .file_usage
-        .iter()
-        .filter(|(_, count)| **count >= 3)
-        .take(10)
-        .map(|(path, count)| format!("{count:>4}  {path}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "{}\n\n{}\n{}\n\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}",
-        text(language, "tui.session_file"),
-        session.path,
-        session.cwd,
-        kv_block(&[
-            (text(language, "tui.size"), format_bytes(size)),
-            (text(language, "tui.last_changed"), modified),
-        ]),
-        text(language, "tui.files_it_touched"),
-        if accessed.is_empty() {
-            text(language, "tui.none_observed").to_string()
-        } else {
-            accessed
-        },
-        text(language, "tui.possible_repeated_reads",),
-        if repeated.is_empty() {
-            text(language, "tui.no_file_appeared_3_or_more_times").to_string()
-        } else {
-            repeated
-        },
-        text(language, "tui.this_count_comes_from_file_paths_in")
-    )
-}
-
 fn primary_finding(session: &Session, language: Language) -> String {
     match inspect_reason(session) {
         "critical" => format!(
@@ -2760,33 +4135,82 @@ fn primary_finding(session: &Session, language: Language) -> String {
     }
 }
 
-fn explorer_evidence(session: &Session, language: Language) -> Vec<String> {
+fn styled_explorer_evidence(session: &Session, language: Language) -> Vec<(Color, String)> {
     let mut evidence = Vec::new();
     let context = &session.diagnostics.context_utilization;
+    let secrets = theme::session_secret_count(session);
+    if secrets > 0 {
+        evidence.push((
+            theme::CRIT,
+            format!(
+                "{secrets} {}",
+                text(language, "tui.ui.secrets_redacted_note")
+            ),
+        ));
+    }
     if session.metrics.tool_calls_fail > 0 {
         let rate = session.metrics.tool_calls_fail as f64
             / session.metrics.tool_calls_total.max(1) as f64
             * 100.0;
-        evidence.push(format!(
-            "{} / {} {} ({rate:.0}%)",
-            session.metrics.tool_calls_fail,
-            session.metrics.tool_calls_total,
-            text(language, "tui.tool_calls_failed")
+        evidence.push((
+            theme::CRIT,
+            format!(
+                "{} / {} {} ({rate:.0}%)",
+                session.metrics.tool_calls_fail,
+                session.metrics.tool_calls_total,
+                text(language, "tui.tool_calls_failed")
+            ),
         ));
     }
     if context.utilization_pct > 0.0 && context.risk_level != "good" {
-        evidence.push(format!(
-            "{} {} ({})",
-            text(language, "tui.context_2"),
-            format_context_pct(context.utilization_pct),
-            i18n::risk_label(&context.risk_level, language)
+        evidence.push((
+            risk_color(&context.risk_level),
+            format!(
+                "{} {} ({})",
+                text(language, "tui.context_2"),
+                format_context_pct(context.utilization_pct),
+                i18n::risk_label(&context.risk_level, language)
+            ),
         ));
     }
     if session.diagnostics.loop_cost.loop_groups > 0 {
-        evidence.push(format!(
-            "{} {}",
-            session.diagnostics.loop_cost.loop_groups,
-            text(language, "tui.repeat_loops_2")
+        evidence.push((
+            theme::WARN,
+            format!(
+                "{} {}",
+                session.diagnostics.loop_cost.loop_groups,
+                text(language, "tui.repeat_loops_2")
+            ),
+        ));
+    }
+    if !session.diagnostics.alternating_loops.is_empty() {
+        evidence.push((
+            theme::WARN,
+            format!(
+                "{} {}",
+                session.diagnostics.alternating_loops.len(),
+                text(language, "tui.ui.alternating_loops")
+            ),
+        ));
+    }
+    if session.metrics.cache_bust_events > 0 {
+        evidence.push((
+            theme::WARN,
+            format!(
+                "{} {} ({})",
+                session.metrics.cache_bust_events,
+                text(language, "tui.ui.cache_busts"),
+                format_compact_cost(session.metrics.cache_bust_cost)
+            ),
+        ));
+    }
+    if let Some(first_ineff) = session.diagnostics.file_inefficiencies.first() {
+        evidence.push((
+            theme::WARN,
+            format!(
+                "{}: {} ({}x)",
+                first_ineff.kind, first_ineff.target, first_ineff.count
+            ),
         ));
     }
     for anomaly in session
@@ -2795,10 +4219,18 @@ fn explorer_evidence(session: &Session, language: Language) -> Vec<String> {
         .filter(|anomaly| anomaly.kind != "tool_failures")
         .take(3)
     {
-        evidence.push(anomaly.detail_for(language));
+        let col = if anomaly.severity == "high" || anomaly.severity == "critical" {
+            theme::CRIT
+        } else {
+            theme::WARN
+        };
+        evidence.push((col, anomaly.detail_for(language)));
     }
     if evidence.is_empty() {
-        evidence.push(text(language, "tui.there_s_not_much_extra_detail_for").to_string());
+        evidence.push((
+            theme::MUTED,
+            text(language, "tui.there_s_not_much_extra_detail_for").to_string(),
+        ));
     }
     evidence
 }
@@ -2879,51 +4311,11 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Lays metric chips out in one row when they fit, otherwise in a grid whose
-/// columns share a width so values never wrap mid-chip.
-fn metric_rows(metrics: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
-    const GAP: usize = 5;
-    let widths = metrics.iter().map(Span::width).collect::<Vec<_>>();
-    let single = widths.iter().sum::<usize>() + GAP * widths.len().saturating_sub(1);
-    if single <= width as usize {
-        let mut spans = Vec::new();
-        for (index, span) in metrics.into_iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::raw(" ".repeat(GAP)));
-            }
-            spans.push(span);
-        }
-        return vec![Line::from(spans)];
-    }
-    let column = widths.iter().copied().max().unwrap_or(0) + GAP;
-    let per_row = (width as usize / column.max(1)).clamp(1, metrics.len().max(1));
-    metrics
-        .chunks(per_row)
-        .map(|chunk| {
-            let mut spans = Vec::new();
-            for (index, span) in chunk.iter().enumerate() {
-                spans.push(span.clone());
-                if index + 1 < chunk.len() {
-                    spans.push(Span::raw(" ".repeat(column - span.width())));
-                }
-            }
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn metric_span(label: &str, value: String, color: Color) -> Span<'static> {
-    Span::styled(
-        format!("{label} {value}"),
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    )
-}
-
 fn risk_color(risk: &str) -> Color {
     match risk {
-        "critical" => Color::LightRed,
-        "warning" => Color::Yellow,
-        _ => Color::Cyan,
+        "critical" => theme::CRIT,
+        "warning" => theme::WARN,
+        _ => theme::ACCENT,
     }
 }
 
