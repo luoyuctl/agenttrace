@@ -85,10 +85,22 @@ pub fn report_json_with_language(session: &Session, language: ReportLanguage) ->
         json_float(metrics.cost_estimated)
     ));
     out.push_str(&format!(
-        "    \"model\": {}\n",
+        "    \"model\": {}",
         json_string(&metrics.model_used)
     ));
-    out.push_str("  },\n");
+    if !metrics.provider.is_empty() {
+        out.push_str(&format!(
+            ",\n    \"provider\": {}",
+            json_string(&metrics.provider)
+        ));
+    }
+    if !metrics.provenance.pricing_match_status.is_empty() {
+        out.push_str(&format!(
+            ",\n    \"pricing_match_status\": {}",
+            json_string(&metrics.provenance.pricing_match_status)
+        ));
+    }
+    out.push_str("\n  },\n");
     out.push_str(&format!("  \"health_score\": {},\n", session.health));
     out.push_str("  \"latency\": {\n");
     out.push_str(&format!("    \"avg\": {},\n", json_float(latency_avg)));
@@ -147,6 +159,12 @@ pub fn report_json_with_language(session: &Session, language: ReportLanguage) ->
         "    \"cache_write\": {},\n",
         metrics.tokens_cache_w
     ));
+    if metrics.tokens_cache_w_1h > 0 {
+        out.push_str(&format!(
+            "    \"cache_write_1h\": {},\n",
+            metrics.tokens_cache_w_1h
+        ));
+    }
     out.push_str(&format!("    \"input\": {},\n", metrics.tokens_input));
     out.push_str(&format!("    \"output\": {},\n", metrics.tokens_output));
     out.push_str(&format!("    \"total\": {}\n", total_tokens));

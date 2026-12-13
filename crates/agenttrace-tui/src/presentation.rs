@@ -2276,6 +2276,49 @@ pub(super) fn diagnostics_native_text(session: &Session, language: Language) -> 
             item.description_for(language)
         ));
     }
+    for cycle in diagnostics.alternating_loops.iter().take(2) {
+        lines.push(format!(
+            "{}: {}",
+            text(language, "tui.loop_analysis"),
+            cycle.detail_for(language)
+        ));
+    }
+    for item in diagnostics.file_inefficiencies.iter().take(3) {
+        lines.push(format!(
+            "{} [{}]: {}",
+            text(language, "tui.file_efficiency"),
+            localized_level(&item.severity, language),
+            item.detail_for(language)
+        ));
+    }
+    if session.metrics.cache_bust_events > 0 {
+        lines.push(format!(
+            "{}: {}x ({})",
+            text(language, "tui.cache_bust"),
+            session.metrics.cache_bust_events,
+            format_compact_cost(session.metrics.cache_bust_cost)
+        ));
+    }
+    for finding in diagnostics.secret_findings.iter().take(3) {
+        lines.push(format!(
+            "{} [{}]: {} ({}, {}x)",
+            text(language, "tui.security_signal"),
+            localized_level("high", language),
+            finding.kind,
+            finding.surface,
+            finding.count
+        ));
+    }
+    for risk in diagnostics.risk_signals.iter().take(3) {
+        lines.push(format!(
+            "{} [{}]: {} via {} ({}x)",
+            text(language, "tui.security_signal"),
+            localized_level(&risk.severity, language),
+            risk.kind,
+            risk.tool_name,
+            risk.count
+        ));
+    }
     for fix in fix_suggestions(session).into_iter().take(3) {
         let (_, description, action) = fix.text_for(language);
         lines.push(format!(

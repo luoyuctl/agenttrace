@@ -2,16 +2,18 @@ use agenttrace_core::tr;
 use agenttrace_core::{
     add_baseline_comparison, average_health, compute_overview, context_trends_with_language,
     cost_audit_with_language, data_health, delivery_evidence_with_git_and_language, demo_sessions,
-    evaluate_overview_gate, filter_sessions, fix_suggestions, inspect_first,
-    load_sessions_with_options, mcp_governance_with_language, parse_file, predict_cost_anomaly,
-    pricing_cache_path, recommendations_with_language, render_doctor_report_with_language,
-    render_model_pricing_list, render_test_match, render_waste_report_with_language,
+    discover_configured_mcp_servers, evaluate_overview_gate_with_options, filter_sessions,
+    fix_suggestions, inspect_first, load_sessions_with_options, mcp_governance_with_configured,
+    mcp_governance_with_language, parse_file, predict_cost_anomaly, pricing_cache_path,
+    recommendations_with_language, render_doctor_report_with_language, render_model_pricing_list,
+    render_test_match, render_waste_json_with_language, render_waste_report_with_language,
     report_compare_json, report_json_with_language, report_overview_html_with_context,
     report_overview_json_with_context, report_overview_markdown_with_context,
     report_overview_text_with_context, report_search_json, report_search_text_with_language,
     report_text_with_language, search_sessions, session_capability, tool_fail_rate, total_tokens,
-    update_pricing, usage_blocks, usage_by_period, usage_tz_label, BaselineThresholds, LoadOptions,
-    LoadReport, Message, ReportLanguage, Session, TimeRange, UsagePeriod, UsageTz, VERSION,
+    update_pricing, usage_blocks, usage_by_period, usage_tz_label, BaselineThresholds, GateOptions,
+    LoadOptions, LoadReport, Message, ReportLanguage, Session, TimeRange, UsagePeriod, UsageTz,
+    VERSION,
 };
 use anyhow::{bail, Context};
 use chrono::Utc;
@@ -85,8 +87,12 @@ struct Args {
     fail_under_health: i32,
     #[arg(long = "fail-on-critical")]
     fail_on_critical: bool,
+    #[arg(long = "fail-on-secrets")]
+    fail_on_secrets: bool,
     #[arg(long = "max-tool-fail-rate")]
     max_tool_fail_rate: Option<f64>,
+    #[arg(long = "max-cost-usd")]
+    max_cost_usd: Option<f64>,
     #[arg(long)]
     baseline: Option<String>,
     #[arg(long = "baseline-max-duration-delta-pct", default_value_t = 0.0)]
@@ -169,7 +175,9 @@ const HELP_KEYS: &[(&str, &str)] = &[
     ("search_limit", "cli.help.search_limit"),
     ("fail_under_health", "cli.help.fail_under_health"),
     ("fail_on_critical", "cli.help.fail_on_critical"),
+    ("fail_on_secrets", "cli.help.fail_on_secrets"),
     ("max_tool_fail_rate", "cli.help.max_tool_fail_rate"),
+    ("max_cost_usd", "cli.help.max_cost_usd"),
     ("baseline", "cli.help.baseline"),
     (
         "baseline_max_duration_delta_pct",
@@ -259,6 +267,9 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     validate_primary_action(&args)?;
     validate_gate_thresholds(&args)?;
+    if has_overview_gate(&args) && !args.overview {
+        bail!("{}", tr(language, "cli.err.gate_requires_overview"));
+    }
     if matches!(args.format.as_str(), "markdown" | "md" | "html")
         && !(args.overview
             || args.audit
@@ -277,7 +288,12 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
 
     if args.clear_cache {
         agenttrace_core::clear_session_cache()?;
-        write_stdout(&format!("{}\n", tr(language, "cli.msg.cache_cleared")))?;
+        let msg = tr(language, "cli.msg.cache_cleared");
+        if args.format == "json" && has_session_action(&args) {
+            eprintln!("{msg}");
+        } else {
+            write_stdout(&format!("{msg}\n"))?;
+        }
         if !has_session_action(&args) {
             return Ok(());
         }
@@ -361,7 +377,16 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
         } else if args.recommend {
             serde_json::to_value(recommendations_with_language(&sessions, language))?
         } else if args.mcp_governance {
-            serde_json::to_value(mcp_governance_with_language(&sessions, language))?
+            if args.demo {
+                serde_json::to_value(mcp_governance_with_language(&sessions, language))?
+            } else {
+                let configured = discover_configured_mcp_servers();
+                serde_json::to_value(mcp_governance_with_configured(
+                    &sessions,
+                    &configured,
+                    language,
+                ))?
+            }
         } else if args.context_trends {
             serde_json::to_value(context_trends_with_language(&sessions, language))?
         } else {
@@ -393,13 +418,18 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
         let sessions = prepare_cli_view(load_sessions(&args)?, &args)?;
         let session =
             latest_session(&sessions).with_context(|| tr(language, "cli.err.no_match"))?;
-        let out = render_waste_report_with_language(session, language);
+        let out = if args.format == "json" {
+            render_waste_json_with_language(session, language)
+        } else {
+            render_waste_report_with_language(session, language)
+        };
         write_output(&args.output, &(out.clone() + "\n"))?;
         write_stdout(&out)?;
         return Ok(());
     }
 
     if (args.latest || args.path.is_some())
+        && !args.overview
         && !args.sessions
         && !args.diagnostics
         && args.inspect.is_none()
@@ -529,12 +559,16 @@ fn run(argv: Vec<OsString>, language: ReportLanguage) -> anyhow::Result<()> {
         }
         write_output(&args.output, &(out.clone() + "\n"))?;
         write_stdout(&out)?;
-        let failures = evaluate_overview_gate(
+        let failures = evaluate_overview_gate_with_options(
             &overview,
             &sessions,
-            args.fail_under_health,
-            args.fail_on_critical,
-            args.max_tool_fail_rate,
+            GateOptions {
+                fail_under_health: args.fail_under_health,
+                fail_on_critical: args.fail_on_critical,
+                max_tool_fail_rate: args.max_tool_fail_rate,
+                max_cost_usd: args.max_cost_usd,
+                fail_on_secrets: args.fail_on_secrets,
+            },
         );
         if !failures.is_empty() {
             for failure in failures {
@@ -691,6 +725,7 @@ fn flag_takes_value(arg: &OsString) -> bool {
             | "--search-limit"
             | "--fail-under-health"
             | "--max-tool-fail-rate"
+            | "--max-cost-usd"
             | "--baseline"
             | "--baseline-max-duration-delta-pct"
             | "--baseline-max-cost-delta-pct"
@@ -1314,6 +1349,14 @@ fn validate_primary_action(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn has_overview_gate(args: &Args) -> bool {
+    args.fail_under_health > 0
+        || args.fail_on_critical
+        || args.max_tool_fail_rate.is_some()
+        || args.max_cost_usd.is_some()
+        || args.fail_on_secrets
+}
+
 fn validate_gate_thresholds(args: &Args) -> anyhow::Result<()> {
     if !(0..=100).contains(&args.fail_under_health) {
         bail!("{}", tr(language_of(args), "cli.err.fail_under_health"));
@@ -1323,6 +1366,12 @@ fn validate_gate_thresholds(args: &Args) -> anyhow::Result<()> {
         .is_some_and(|value| !value.is_finite() || !(0.0..=100.0).contains(&value))
     {
         bail!("{}", tr(language_of(args), "cli.err.max_tool_fail_rate"));
+    }
+    if args
+        .max_cost_usd
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        bail!("{}", tr(language_of(args), "cli.err.max_cost_usd"));
     }
     if args.search.is_some() && args.search_limit == 0 {
         bail!("{}", tr(language_of(args), "cli.err.search_limit"));
@@ -1561,7 +1610,9 @@ mod tests {
             search_limit: 20,
             fail_under_health: 0,
             fail_on_critical: false,
+            fail_on_secrets: false,
             max_tool_fail_rate: None,
+            max_cost_usd: None,
             baseline: None,
             baseline_max_duration_delta_pct: 0.0,
             baseline_max_cost_delta_pct: 0.0,

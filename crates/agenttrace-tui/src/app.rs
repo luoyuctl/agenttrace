@@ -285,6 +285,7 @@ struct App {
     sort_key: SortKey,
     sort_desc: bool,
     scroll: u16,
+    preview_scroll: u16,
     pending_load: Option<Receiver<LoadMessage>>,
     load_state: LoadState,
     language: Language,
@@ -418,6 +419,7 @@ impl App {
             sort_key: SortKey::Recent,
             sort_desc: true,
             scroll: 0,
+            preview_scroll: 0,
             pending_load: None,
             load_state: LoadState::default(),
             language: Language::En,
@@ -1321,6 +1323,7 @@ impl App {
         self.explorer_selected = self
             .explorer_selected
             .min(self.filtered.len().saturating_sub(1));
+        self.preview_scroll = 0;
         self.overview = compute_overview_iter(
             self.filtered
                 .iter()
@@ -1693,6 +1696,8 @@ mod motion;
 mod presentation;
 #[path = "shared.rs"]
 mod shared;
+#[path = "theme.rs"]
+mod theme;
 
 use explorer::*;
 use filters::*;

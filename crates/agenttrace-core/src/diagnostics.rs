@@ -1,7 +1,10 @@
-use crate::{Event, Language, Message, Metrics, Session};
+use crate::{
+    extract_tool_call_files, normalize_tool_args, round4, Event, Language, Message, Metrics,
+    RiskSignal, SecretFinding, Session,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +17,40 @@ pub struct Diagnostics {
     pub unused_tools: Vec<UnusedTool>,
     pub stuck_patterns: Vec<StuckPattern>,
     pub steps: Vec<TraceStep>,
+    /// Zero-leak secret exposure counts (never stores secret values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_findings: Vec<SecretFinding>,
+    /// High-risk shell or credential-path signals (never stores raw args).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_signals: Vec<RiskSignal>,
+    /// File re-reads, junk-directory reads, edit churn, and edit-without-read signals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_inefficiencies: Vec<FileInefficiency>,
+    /// Alternating A-B-A-B tool cycles (for example repeated Edit -> Bash failure loops).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternating_loops: Vec<AlternatingLoop>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileInefficiency {
+    pub kind: String,
+    pub target: String,
+    pub count: usize,
+    pub severity: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Message::is_empty")]
+    pub i18n: Message,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlternatingLoop {
+    pub tool_a: String,
+    pub tool_b: String,
+    pub cycles: usize,
+    pub severity: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Message::is_empty")]
+    pub i18n: Message,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +118,9 @@ pub struct ContextUtilization {
     pub suggestion: String,
     #[serde(default, skip_serializing_if = "Message::is_empty")]
     pub suggestion_i18n: Message,
+    /// `"measured_peak_tokens"` when computed from usage records, `"estimated_from_text"` otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub measurement: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,14 +397,18 @@ fn p95_gap(session: &Session) -> f64 {
 
 pub(crate) fn analyze_diagnostics(events: &[Event], metrics: &Metrics) -> Diagnostics {
     Diagnostics {
-        loop_cost: loop_cost(events, metrics.cost_estimated),
+        loop_cost: loop_cost(events, metrics),
         loop_fingerprints: loop_fingerprints(events),
         tool_latencies: tool_latencies(events),
-        context_utilization: context_utilization(events, &metrics.model_used),
+        context_utilization: context_utilization(events, metrics),
         large_params: large_params(events),
         unused_tools: unused_tools(events),
         stuck_patterns: stuck_patterns(events, metrics),
         steps: trace_steps(events, &metrics.model_used),
+        secret_findings: crate::secrets::scan_secret_findings(events),
+        risk_signals: crate::secrets::scan_risk_signals(events),
+        file_inefficiencies: file_inefficiencies(events),
+        alternating_loops: alternating_loops(events),
     }
 }
 
@@ -436,7 +480,13 @@ macro_rules! localized_detail {
     )*};
 }
 
-localized_detail!(LoopFingerprint, LargeParam, UnusedTool);
+localized_detail!(
+    LoopFingerprint,
+    LargeParam,
+    UnusedTool,
+    FileInefficiency,
+    AlternatingLoop
+);
 
 impl ContextUtilization {
     pub fn suggestion_for(&self, language: Language) -> String {
@@ -622,6 +672,67 @@ pub fn session_findings(session: &Session, history: &[Session]) -> Vec<SessionFi
             pattern.pattern.replace('_', " "),
         ));
     }
+    if let Some(cycle) = diagnostics.alternating_loops.first() {
+        findings.push(finding(
+            "alternating_loop",
+            cycle.cycles as f64,
+            &cycle.detail,
+            &cycle.severity,
+            "cycle",
+            format!("{}<->{} ({}x)", cycle.tool_a, cycle.tool_b, cycle.cycles),
+        ));
+    }
+    if session.metrics.cache_bust_events > 0 {
+        findings.push(finding(
+            "cache_bust",
+            session.metrics.cache_bust_cost,
+            "",
+            if session.metrics.cache_bust_cost >= 1.0 {
+                "high"
+            } else {
+                "medium"
+            },
+            "cache_bust_events",
+            format!(
+                "{} (${:.2})",
+                session.metrics.cache_bust_events, session.metrics.cache_bust_cost
+            ),
+        ));
+    }
+    if !diagnostics.secret_findings.is_empty() {
+        let total: usize = diagnostics.secret_findings.iter().map(|f| f.count).sum();
+        let kinds = diagnostics
+            .secret_findings
+            .iter()
+            .map(|f| f.kind.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        findings.push(finding(
+            "secret_exposure",
+            total as f64,
+            &kinds,
+            "high",
+            "secret_kinds",
+            format!("{total} ({kinds})"),
+        ));
+    }
+    if let Some(risk) = diagnostics
+        .risk_signals
+        .iter()
+        .find(|r| r.severity == "high")
+        .or_else(|| diagnostics.risk_signals.first())
+    {
+        findings.push(finding(
+            "risk_signal",
+            risk.count as f64,
+            &risk.tool_name,
+            &risk.severity,
+            "signal",
+            format!("{} ({}x)", risk.kind, risk.count),
+        ));
+    }
     let alert = predict_cost_anomaly(history, session);
     if alert.triggered {
         findings.push(finding(
@@ -663,40 +774,130 @@ pub fn loop_waste_percent(loop_cost: f64, total_cost: f64) -> f64 {
     loop_cost.clamp(0.0, total_cost) / total_cost * 100.0
 }
 
-fn loop_cost(events: &[Event], total_cost: f64) -> LoopCost {
-    let mut last = "";
-    let mut consecutive = 0;
-    let mut max_consecutive = 0;
-    let mut max_tool = "";
-    let mut retries = 0;
+/// Shared tool-result error classification used by metrics and loop/file diagnostics.
+pub(crate) fn tool_result_is_error(event: &Event) -> bool {
+    if event.is_error {
+        return true;
+    }
+    if event.content.is_empty() {
+        return false;
+    }
+    if let Ok(serde_json::Value::Object(obj)) =
+        serde_json::from_str::<serde_json::Value>(&event.content)
+    {
+        if obj.get("success") == Some(&serde_json::Value::Bool(false))
+            || obj
+                .get("error")
+                .is_some_and(|value| !matches!(value, serde_json::Value::Null))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn loop_cost(events: &[Event], metrics: &Metrics) -> LoopCost {
+    let total_cost = metrics.cost_estimated;
+    let failed_ids: BTreeSet<&str> = events
+        .iter()
+        .filter(|event| {
+            event.role == "tool" && tool_result_is_error(event) && !event.tool_call_id.is_empty()
+        })
+        .map(|event| event.tool_call_id.as_str())
+        .collect();
+
+    let mut last_name = "";
+    let mut last_args = String::new();
+    let mut last_surface = String::new();
+    let mut consecutive = 0usize;
+    let mut max_consecutive = 0usize;
+    let mut max_tool = String::new();
+    let mut retries = 0usize;
+    let mut loop_groups = 0usize;
+    let mut excess_calls = 0usize;
+
+    let close_run = |consecutive: usize,
+                     last_name: &str,
+                     max_consecutive: &mut usize,
+                     max_tool: &mut String,
+                     loop_groups: &mut usize,
+                     excess_calls: &mut usize| {
+        if consecutive >= 3 {
+            *loop_groups += 1;
+            *excess_calls += consecutive - 1;
+            if consecutive > *max_consecutive {
+                *max_consecutive = consecutive;
+                *max_tool = last_name.to_string();
+            }
+        }
+    };
+
     for call in events.iter().flat_map(|event| &event.tool_calls) {
-        if call.name == last {
+        let norm_args = normalize_tool_args(&call.args);
+        let surface = extract_tool_call_files(&call.args)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let failed = !call.id.is_empty() && failed_ids.contains(call.id.as_str());
+        // Require repeated args or shared target on failed retries so unrelated failed calls
+        // on distinct files (e.g., Read a.rs -> Read b.rs -> Read c.rs) don't merge into a loop.
+        let same_target = !surface.is_empty() && surface == last_surface;
+        let same_loop = call.name == last_name
+            && (norm_args == last_args
+                || (failed && same_target)
+                || (!is_benign_exploration_tool(&call.name) && norm_args.is_empty()));
+        if same_loop {
             consecutive += 1;
             if consecutive >= 3 {
                 retries += 1;
             }
         } else {
-            if consecutive > max_consecutive {
-                max_consecutive = consecutive;
-                max_tool = last;
-            }
+            close_run(
+                consecutive,
+                last_name,
+                &mut max_consecutive,
+                &mut max_tool,
+                &mut loop_groups,
+                &mut excess_calls,
+            );
             consecutive = 1;
-            last = &call.name;
+            last_name = &call.name;
         }
+        last_args = norm_args;
+        last_surface = surface;
     }
-    if consecutive > max_consecutive {
-        max_consecutive = consecutive;
-        max_tool = last;
-    }
-    let tool = if max_consecutive >= 3 {
-        max_consecutive as f64 * 0.015
+    close_run(
+        consecutive,
+        last_name,
+        &mut max_consecutive,
+        &mut max_tool,
+        &mut loop_groups,
+        &mut excess_calls,
+    );
+
+    // Derive loop waste from actual measured per-turn / per-call session cost
+    // rather than fixed dollar constants.
+    let assistant_turns = metrics
+        .assistant_turns
+        .max(events.iter().filter(|e| e.role == "assistant").count())
+        .max(1);
+    let total_calls = metrics
+        .tool_calls_total
+        .max(events.iter().map(|e| e.tool_calls.len()).sum())
+        .max(1);
+    let cost_per_turn = if total_cost.is_finite() && total_cost > 0.0 {
+        total_cost / assistant_turns as f64
     } else {
         0.0
     };
-    let retry = retries as f64 * 0.0075;
-    let raw_total = tool + retry;
+    let calls_per_turn = (total_calls as f64 / assistant_turns as f64).max(1.0);
+    let cost_per_call = cost_per_turn / calls_per_turn;
+
+    let retry_raw = retries as f64 * cost_per_call;
+    let tool_raw = excess_calls.saturating_sub(retries) as f64 * cost_per_call;
+    let raw_total = tool_raw + retry_raw;
     let total = if total_cost.is_finite() && total_cost > 0.0 {
-        raw_total.min(total_cost)
+        round4(raw_total.min(total_cost))
     } else {
         0.0
     };
@@ -706,11 +907,11 @@ fn loop_cost(events: &[Event], total_cost: f64) -> LoopCost {
         0.0
     };
     LoopCost {
-        retry_cost: retry * scale,
-        tool_loop_cost: tool * scale,
+        retry_cost: round4(retry_raw * scale),
+        tool_loop_cost: round4(tool_raw * scale),
         total_loop_cost: total,
         retry_events: retries,
-        loop_groups: usize::from(max_consecutive >= 3),
+        loop_groups,
         loop_type: if max_consecutive >= 3 {
             format!("{max_tool}_loop")
         } else {
@@ -718,6 +919,287 @@ fn loop_cost(events: &[Event], total_cost: f64) -> LoopCost {
         },
         turns: max_consecutive,
     }
+}
+
+fn is_benign_exploration_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    [
+        "read", "view", "grep", "rg", "glob", "find", "list", "search", "ls", "cat",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+}
+
+fn is_read_file_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ["read", "view", "open", "cat"]
+        .iter()
+        .any(|token| lower.contains(token))
+        && !lower.contains("write")
+        && !lower.contains("edit")
+}
+
+fn is_edit_file_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ["edit", "patch", "replace"]
+        .iter()
+        .any(|token| lower.contains(token))
+}
+
+fn is_write_or_edit_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ["write", "edit", "patch", "replace", "create_file"]
+        .iter()
+        .any(|token| lower.contains(token))
+}
+
+const JUNK_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    "target",
+    ".venv",
+    "__pycache__",
+    "vendor",
+    ".next",
+];
+
+fn matching_junk_dir(path: &str) -> Option<&'static str> {
+    path.split('/').find_map(|segment| {
+        JUNK_DIRS
+            .iter()
+            .copied()
+            .find(|junk| segment.eq_ignore_ascii_case(junk))
+    })
+}
+
+/// Produces an opaque redacted file reference (`file#<8-hex>` + safe extension) so
+/// private filenames or path arguments are never persisted in diagnostics or reports.
+fn redacted_file_ref(path: &str) -> String {
+    let short_hash = format!("{:08x}", hash(path));
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|base| base.rsplit_once('.'))
+        .map(|(_, e)| e)
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!("file#{short_hash} (.{ext})"),
+        None => format!("file#{short_hash}"),
+    }
+}
+
+/// Detects repeated file re-reads, junk-directory reads, edit churn, and edit-without-read.
+fn file_inefficiencies(events: &[Event]) -> Vec<FileInefficiency> {
+    let mut read_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut edit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut junk_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut read_before: BTreeSet<String> = BTreeSet::new();
+    let mut edited_without_read: BTreeSet<String> = BTreeSet::new();
+    let mut pending_reads: HashMap<&str, Vec<String>> = HashMap::new();
+    let has_tool_results = events.iter().any(|e| e.role == "tool");
+
+    for event in events {
+        if event.role == "tool" {
+            if !event.tool_call_id.is_empty() {
+                if let Some(files) = pending_reads.remove(event.tool_call_id.as_str()) {
+                    // 仅成功的读取结果才计入 read_before，失败读取不抑制 edit_without_read 告警
+                    if !tool_result_is_error(event) {
+                        for file in files {
+                            read_before.insert(file);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for call in &event.tool_calls {
+            let files = extract_tool_call_files(&call.args);
+            if files.is_empty() {
+                continue;
+            }
+            let is_read = is_read_file_tool(&call.name);
+            let is_edit = is_edit_file_tool(&call.name);
+            let is_write = is_write_or_edit_tool(&call.name);
+            let mut deferred_read_files = Vec::new();
+            for file in files {
+                if let Some(junk) = matching_junk_dir(&file) {
+                    if is_read || is_benign_exploration_tool(&call.name) {
+                        *junk_counts.entry(junk).or_insert(0) += 1;
+                    }
+                }
+                if is_read {
+                    *read_counts.entry(file.clone()).or_insert(0) += 1;
+                    if has_tool_results && !call.id.is_empty() {
+                        deferred_read_files.push(file);
+                    } else {
+                        read_before.insert(file);
+                    }
+                } else if is_write {
+                    if is_edit && !read_before.contains(&file) {
+                        edited_without_read.insert(file.clone());
+                    }
+                    *edit_counts.entry(file).or_insert(0) += 1;
+                }
+            }
+            if !deferred_read_files.is_empty() {
+                pending_reads.insert(call.id.as_str(), deferred_read_files);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (file, count) in read_counts {
+        if count >= 5 {
+            let target = redacted_file_ref(&file);
+            let severity = if count >= 10 { "high" } else { "medium" };
+            let i18n = Message::new("msg.file_inefficiency.duplicate_read")
+                .arg("target", &target)
+                .arg("count", count);
+            out.push(FileInefficiency {
+                kind: "duplicate_read".to_string(),
+                target,
+                count,
+                severity: severity.to_string(),
+                detail: i18n.render_or(Language::En, ""),
+                i18n,
+            });
+        }
+    }
+    for (dir, count) in junk_counts {
+        if count >= 3 {
+            let severity = if count >= 10 { "high" } else { "medium" };
+            let i18n = Message::new("msg.file_inefficiency.junk_dir_read")
+                .arg("target", dir)
+                .arg("count", count);
+            out.push(FileInefficiency {
+                kind: "junk_dir_read".to_string(),
+                target: dir.to_string(),
+                count,
+                severity: severity.to_string(),
+                detail: i18n.render_or(Language::En, ""),
+                i18n,
+            });
+        }
+    }
+    for (file, count) in edit_counts {
+        if count >= 4 {
+            let target = redacted_file_ref(&file);
+            let severity = if count >= 8 { "high" } else { "medium" };
+            let i18n = Message::new("msg.file_inefficiency.edit_churn")
+                .arg("target", &target)
+                .arg("count", count);
+            out.push(FileInefficiency {
+                kind: "edit_churn".to_string(),
+                target,
+                count,
+                severity: severity.to_string(),
+                detail: i18n.render_or(Language::En, ""),
+                i18n,
+            });
+        }
+    }
+    if edited_without_read.len() >= 3 {
+        let count = edited_without_read.len();
+        let severity = if count >= 6 { "high" } else { "medium" };
+        let i18n = Message::new("msg.file_inefficiency.edit_without_read").arg("count", count);
+        out.push(FileInefficiency {
+            kind: "edit_without_read".to_string(),
+            target: format!("{count} files"),
+            count,
+            severity: severity.to_string(),
+            detail: i18n.render_or(Language::En, ""),
+            i18n,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    out
+}
+
+/// Detects A-B-A-B-A-B alternating tool loops (3+ cycles) where at least one step fails
+/// or touches a repeated file/argument surface (avoiding false positives on normal multi-file refactoring).
+fn alternating_loops(events: &[Event]) -> Vec<AlternatingLoop> {
+    let failed_ids: BTreeSet<&str> = events
+        .iter()
+        .filter(|event| {
+            event.role == "tool" && tool_result_is_error(event) && !event.tool_call_id.is_empty()
+        })
+        .map(|event| event.tool_call_id.as_str())
+        .collect();
+    let seq: Vec<(&str, bool, String)> = events
+        .iter()
+        .flat_map(|event| &event.tool_calls)
+        .map(|call| {
+            let failed = !call.id.is_empty() && failed_ids.contains(call.id.as_str());
+            let files = extract_tool_call_files(&call.args);
+            let surface = files
+                .first()
+                .cloned()
+                .unwrap_or_else(|| normalize_tool_args(&call.args));
+            (call.name.as_str(), failed, surface)
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 5 < seq.len() {
+        let a = seq[i].0;
+        let b = seq[i + 1].0;
+        if a.is_empty() || b.is_empty() || a == b {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 2;
+        while end < seq.len() {
+            let expected = if (end - i) % 2 == 0 { a } else { b };
+            if seq[end].0 == expected {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let len = end - i;
+        let cycles = len / 2;
+        if cycles >= 3 {
+            let slice = &seq[i..end];
+            let has_failure = slice.iter().any(|(_, failed, _)| *failed);
+            let repeated_surface = slice
+                .iter()
+                .filter(|(_, _, s)| !s.is_empty())
+                .fold(HashMap::<&str, usize>::new(), |mut acc, (_, _, s)| {
+                    *acc.entry(s.as_str()).or_insert(0) += 1;
+                    acc
+                })
+                .values()
+                .any(|&c| c >= 3);
+            if has_failure || repeated_surface {
+                let severity = if cycles >= 4 { "high" } else { "medium" };
+                let i18n = Message::new("msg.alternating_loop")
+                    .arg("tool_a", a)
+                    .arg("tool_b", b)
+                    .arg("cycles", cycles);
+                out.push(AlternatingLoop {
+                    tool_a: a.to_string(),
+                    tool_b: b.to_string(),
+                    cycles,
+                    severity: severity.to_string(),
+                    detail: i18n.render_or(Language::En, ""),
+                    i18n,
+                });
+            }
+            // 若以奇数尾项结束，则保留尾项作为下一段交替循环（如 A B ... A C A C A C）的起点
+            i = if len % 2 == 1 { end - 1 } else { end };
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn loop_fingerprints(events: &[Event]) -> Vec<LoopFingerprint> {
@@ -880,58 +1362,65 @@ fn tool_latencies(events: &[Event]) -> Vec<ToolLatency> {
     out
 }
 
-fn context_utilization(events: &[Event], model: &str) -> ContextUtilization {
-    let lower = model.to_ascii_lowercase();
-    let total: usize = if lower.contains("gemini") {
-        1_048_576
-    } else if lower.contains("claude") {
-        200_000
-    } else if lower.contains("gpt") || lower.contains("deepseek") {
-        128_000
+fn context_utilization(events: &[Event], metrics: &Metrics) -> ContextUtilization {
+    let total = if metrics.peak_context_limit > 0 {
+        metrics.peak_context_limit
     } else {
-        131_072
+        crate::pricing::context_window_for(&metrics.model_used).max(1)
     };
-    let tools = events
+    let unique_tools = events
         .iter()
         .flat_map(|event| &event.tool_calls)
         .map(|call| call.name.as_str())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        .max(8)
-        * 300;
-    let history = events
-        .iter()
-        .map(|event| event.content.len() + event.reasoning.len())
-        .sum::<usize>()
-        / 2;
-    let system = 12_000;
-    let used = tools + history + system;
+        .collect::<BTreeSet<_>>()
+        .len();
+    let est_tools = unique_tools.max(8) * 300;
+    let est_system = 12_000usize;
+
+    let (tools, system, history, used, measurement) = if metrics.peak_prompt_tokens > 0 {
+        // Measured peak single-turn prompt tokens (`input + cache_write + cache_read`).
+        let used = metrics.peak_prompt_tokens as usize;
+        let tools = est_tools.min(used);
+        let system = est_system.min(used.saturating_sub(tools));
+        let history = used.saturating_sub(tools + system);
+        (tools, system, history, used, "measured_peak_tokens")
+    } else {
+        let history = events
+            .iter()
+            .map(|event| event.content.len() + event.reasoning.len())
+            .sum::<usize>()
+            / 4;
+        let used = est_tools + history + est_system;
+        (est_tools, est_system, history, used, "estimated_from_text")
+    };
     let available = total.saturating_sub(used);
+    let utilization_pct = used as f64 / total as f64 * 100.0;
+    let risk_level = if utilization_pct >= 90.0 {
+        "critical"
+    } else if utilization_pct >= 75.0 {
+        "warning"
+    } else {
+        "good"
+    };
     ContextUtilization {
         estimated_total: total,
         tool_definitions: tools,
         conversation_history: history,
         system_prompt: system,
         available_for_task: available,
-        utilization_pct: used as f64 / total as f64 * 100.0,
-        risk_level: if available < 20_000 {
-            "critical"
-        } else if available < 50_000 {
-            "warning"
-        } else {
-            "good"
-        }
-        .to_string(),
-        suggestion: if available < 50_000 {
+        utilization_pct,
+        risk_level: risk_level.to_string(),
+        suggestion: if risk_level != "good" {
             "Reduce conversation or tool context before continuing.".to_string()
         } else {
             String::new()
         },
-        suggestion_i18n: if available < 50_000 {
+        suggestion_i18n: if risk_level != "good" {
             Message::new("msg.context.reduce")
         } else {
             Message::default()
         },
+        measurement: measurement.to_string(),
     }
 }
 
@@ -1335,5 +1824,144 @@ mod tests {
             diagnostics: Diagnostics::default(),
             cwd: String::new(),
         }
+    }
+
+    #[test]
+    fn loop_cost_scales_with_real_session_cost_and_ignores_distinct_reads() {
+        let mut read_events = Vec::new();
+        for idx in 0..5 {
+            read_events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("r{idx}"),
+                    name: "Read".to_string(),
+                    args: format!(r#"{{"file_path":"src/file_{idx}.rs"}}"#),
+                }],
+                ..Event::default()
+            });
+        }
+        let metrics = Metrics {
+            assistant_turns: 5,
+            tool_calls_total: 5,
+            cost_estimated: 10.0,
+            ..Metrics::default()
+        };
+        let distinct = analyze_diagnostics(&read_events, &metrics);
+        assert_eq!(distinct.loop_cost.loop_groups, 0);
+        assert_eq!(distinct.loop_cost.total_loop_cost, 0.0);
+
+        // True loop on a $20/10-turn session must reflect real per-turn cost (~$10+), not $0.15.
+        let mut stuck_events = Vec::new();
+        for idx in 0..6 {
+            stuck_events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("b{idx}"),
+                    name: "Bash".to_string(),
+                    args: r#"{"command":"cargo test"}"#.to_string(),
+                }],
+                ..Event::default()
+            });
+        }
+        let expensive = Metrics {
+            assistant_turns: 10,
+            tool_calls_total: 10,
+            cost_estimated: 20.0,
+            ..Metrics::default()
+        };
+        let diag = analyze_diagnostics(&stuck_events, &expensive);
+        assert_eq!(diag.loop_cost.loop_groups, 1);
+        assert!(
+            diag.loop_cost.total_loop_cost >= 5.0,
+            "expected measured loop cost >= $5, got {}",
+            diag.loop_cost.total_loop_cost
+        );
+    }
+
+    #[test]
+    fn detects_alternating_loops_and_file_inefficiencies_and_measured_context() {
+        let mut events = Vec::new();
+        for idx in 0..6 {
+            events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("e{idx}"),
+                    name: "Edit".to_string(),
+                    args: r#"{"file_path":"src/app.rs"}"#.to_string(),
+                }],
+                ..Event::default()
+            });
+            events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("t{idx}"),
+                    name: "Bash".to_string(),
+                    args: r#"{"command":"cargo test"}"#.to_string(),
+                }],
+                ..Event::default()
+            });
+            events.push(Event {
+                role: "tool".to_string(),
+                tool_call_id: format!("t{idx}"),
+                content: "test failed".to_string(),
+                is_error: true,
+                ..Event::default()
+            });
+        }
+        for idx in 0..5 {
+            events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("rd{idx}"),
+                    name: "Read".to_string(),
+                    args: r#"{"file_path":"src/lib.rs"}"#.to_string(),
+                }],
+                ..Event::default()
+            });
+        }
+        for idx in 0..3 {
+            events.push(Event {
+                role: "assistant".to_string(),
+                tool_calls: vec![ToolCall {
+                    id: format!("jk{idx}"),
+                    name: "Read".to_string(),
+                    args: format!(r#"{{"file_path":"node_modules/pkg/index_{idx}.js"}}"#),
+                }],
+                ..Event::default()
+            });
+        }
+        let metrics = Metrics {
+            model_used: "claude-opus-5-5".to_string(),
+            peak_prompt_tokens: 250_000,
+            ..Metrics::default()
+        };
+        let diag = analyze_diagnostics(&events, &metrics);
+        assert!(diag
+            .alternating_loops
+            .iter()
+            .any(|c| c.tool_a == "Edit" && c.tool_b == "Bash" && c.cycles == 6));
+        assert!(diag.file_inefficiencies.iter().any(|f| {
+            f.kind == "duplicate_read"
+                && f.target.starts_with("file#")
+                && f.target.ends_with("(.rs)")
+                && !f.target.contains("lib.rs")
+                && !f.detail.contains("lib.rs")
+                && f.count == 5
+        }));
+        assert!(diag
+            .file_inefficiencies
+            .iter()
+            .any(|f| f.kind == "junk_dir_read" && f.target == "node_modules" && f.count == 3));
+        assert!(diag.file_inefficiencies.iter().any(|f| {
+            f.kind == "edit_churn"
+                && f.target.starts_with("file#")
+                && !f.target.contains("app.rs")
+                && f.count == 6
+        }));
+        // Measured peak prompt tokens on 1M window -> 25% utilization, "good" (not critical!).
+        assert_eq!(diag.context_utilization.measurement, "measured_peak_tokens");
+        assert_eq!(diag.context_utilization.estimated_total, 1_000_000);
+        assert!((diag.context_utilization.utilization_pct - 25.0).abs() < 0.01);
+        assert_eq!(diag.context_utilization.risk_level, "good");
     }
 }

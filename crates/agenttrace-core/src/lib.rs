@@ -10,6 +10,7 @@ mod parser;
 mod pricing;
 mod reports;
 mod search;
+mod secrets;
 mod session_cache;
 mod sqlite_sessions;
 mod subagents;
@@ -24,10 +25,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use demo::demo_sessions;
 pub use diagnostics::{
     attention_priority, attention_rank, fix_suggestions, inspect_first, inspect_reason,
-    loop_waste_percent, needs_attention, predict_cost_anomaly, session_findings,
-    ContextUtilization, CostAlert, Diagnostics, FindingEvidence, FixSuggestion, InspectFirst,
-    LargeParam, LoopCost, LoopFingerprint, SessionFinding, StuckPattern, ToolLatency, TraceStep,
-    UnusedTool,
+    loop_waste_percent, needs_attention, predict_cost_anomaly, session_findings, AlternatingLoop,
+    ContextUtilization, CostAlert, Diagnostics, FileInefficiency, FindingEvidence, FixSuggestion,
+    InspectFirst, LargeParam, LoopCost, LoopFingerprint, SessionFinding, StuckPattern, ToolLatency,
+    TraceStep, UnusedTool,
 };
 
 pub use discovery::{
@@ -38,12 +39,13 @@ pub use discovery::{
 };
 pub use doctor::{
     build_doctor_report, render_doctor_report, render_doctor_report_with_language, DoctorDirReport,
-    DoctorReport,
+    DoctorReport, RetentionReport,
 };
 pub use governance::{
     context_trends, context_trends_with_language, cost_audit, cost_audit_with_language,
     delivery_evidence, delivery_evidence_with_git, delivery_evidence_with_git_and_language,
-    delivery_evidence_with_language, mcp_governance, mcp_governance_with_language, recommendations,
+    delivery_evidence_with_language, discover_configured_mcp_servers, mcp_governance,
+    mcp_governance_with_configured, mcp_governance_with_language, recommendations,
     recommendations_with_language, session_cost_audit, session_cost_audit_with_language,
     ContextTrend, ContextTrendTotals, CostAudit, DeliveryEvidence, DeliverySummary, McpGovernance,
     McpGovernanceItem, ModelCostAudit, PriceBreakdown, PricingCoverage, ProjectContextTrend,
@@ -58,8 +60,9 @@ pub use insights::{
 };
 pub use parser::{parse_file, parse_raw_session};
 pub use pricing::{
-    lookup_price, pricing_cache_path, pricing_source, pricing_source_for,
-    render_model_pricing_list, render_test_match, update_pricing,
+    context_window_for, extract_explicit_provider, lookup_price, pricing_cache_path,
+    pricing_match_status, pricing_source, pricing_source_for, render_model_pricing_list,
+    render_test_match, update_pricing,
 };
 pub use reports::{
     add_baseline_comparison, report_compare, report_compare_json, report_compare_with_language,
@@ -73,6 +76,7 @@ pub use reports::{
 pub use search::{
     report_search_json, report_search_text, report_search_text_with_language, search_sessions,
 };
+pub use secrets::{RiskSignal, SecretFinding};
 pub use session_cache::{
     cached_session, clear_session_cache, load_cached_sessions, load_cached_sessions_from_cache,
     load_session_cache, save_session_cache, session_cache_path, store_session, SessionCache,
@@ -83,7 +87,8 @@ pub use usage::{
     usage_blocks, usage_by_period, usage_tz_label, UsageBlock, UsageBucket, UsagePeriod, UsageTz,
 };
 pub use waste::{
-    compute_waste_report, render_waste_report, render_waste_report_with_language, WasteReport,
+    compute_waste_report, render_waste_json_with_language, render_waste_report,
+    render_waste_report_with_language, WasteReport,
 };
 
 pub const VERSION: &str = match option_env!("AGENTTRACE_RELEASE_VERSION") {
@@ -156,6 +161,14 @@ pub struct Event {
         deserialize_with = "deserialize_string"
     )]
     pub source_tool: String,
+    /// Explicit provider name when exposed by the local source (e.g. OpenCode `providerID`).
+    #[serde(
+        default,
+        rename = "Provider",
+        alias = "provider",
+        deserialize_with = "deserialize_string"
+    )]
+    pub provider: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -272,6 +285,27 @@ pub struct MetricProvenance {
     pub cost: String,
     #[serde(rename = "PricingSource")]
     pub pricing_source: String,
+    /// Machine-readable match status: exact, normalized, alias, user_override, fallback_default, mixed_models, unpriced.
+    #[serde(
+        default,
+        rename = "PricingMatchStatus",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub pricing_match_status: String,
+}
+
+/// Per-model token and cost rollup within a session (enables accurate mixed-model attribution).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModelUsage {
+    pub input: i64,
+    pub output: i64,
+    pub cache_write: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub cache_write_1h: i64,
+    pub cache_read: i64,
+    pub cost_estimated: f64,
+    pub calls: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -295,11 +329,32 @@ pub struct Metrics {
     pub tokens_input: i64,
     pub tokens_output: i64,
     pub tokens_cache_w: i64,
+    /// Subset of `tokens_cache_w` written with the 1-hour TTL (priced at 2x input).
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub tokens_cache_w_1h: i64,
     pub tokens_cache_r: i64,
+    /// Peak single-turn prompt tokens (`input + cache_write + cache_read`) measured from usage records.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub peak_prompt_tokens: i64,
+    /// Context window of the model active during the peak-utilization turn (0 = derive from `model_used`).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub peak_context_limit: usize,
+    /// Number of 5m cache-write spikes (>=10k tokens) that occurred after an idle gap >5 minutes.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub cache_bust_events: usize,
+    /// Estimated USD spent rewriting expired 5m prompt cache after idle gaps >5 minutes.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub cache_bust_cost: f64,
     #[serde(skip)]
     pub timestamps: Vec<DateTime<Utc>>,
     pub gaps_sec: Vec<f64>,
     pub model_used: String,
+    /// Explicit provider identity preserved only when exposed by the local source or model prefix.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// Per-model token and cost attribution inside this session.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_usage: BTreeMap<String, ModelUsage>,
     pub source_tool: String,
     pub session_start: String,
     pub session_end: String,
@@ -502,7 +557,10 @@ pub fn session_from_events(name: &str, path: &str, events: Vec<Event>) -> anyhow
     let mut model = "default".to_string();
     let mut cwd = String::new();
     for event in &events {
-        if !event.model_used.is_empty() && event.model_used != "unknown" {
+        if !event.model_used.is_empty()
+            && event.model_used != "unknown"
+            && event.model_used != "<synthetic>"
+        {
             model = event.model_used.clone();
         }
         if cwd.is_empty() && !event.cwd.is_empty() {
@@ -626,7 +684,10 @@ fn tag_body<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 pub fn analyze(events: &[Event], model: &str) -> Metrics {
-    let price = pricing::lookup_price(model);
+    let default_price = pricing::lookup_price(model);
+    let mut price_cache: std::collections::HashMap<String, pricing::Price> =
+        std::collections::HashMap::new();
+    price_cache.insert(model.to_string(), default_price);
     let mut metrics = Metrics {
         model_used: model.to_string(),
         tool_usage: BTreeMap::new(),
@@ -652,6 +713,9 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
     // Unix seconds of the latest timestamped event, used to place usage records
     // that carry no timestamp of their own.
     let mut last_ts: Option<i64> = None;
+    let mut prev_usage_ts: Option<i64> = None;
+    let mut total_event_cost = 0.0;
+    let mut peak_util_ratio: f64 = 0.0;
     // (latest timestamp seen before the record, tokens, cost) per usage record.
     let mut pending_points: Vec<(Option<i64>, i64, f64)> = Vec::new();
     for event in events {
@@ -662,7 +726,16 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
         {
             metrics.source_tool = event.source_tool.clone();
         }
+        if metrics.provider.is_empty() && !event.provider.trim().is_empty() {
+            metrics.provider = event.provider.trim().to_ascii_lowercase();
+        }
+        if metrics.provider.is_empty() && !event.model_used.is_empty() {
+            if let Some(provider) = pricing::extract_explicit_provider(&event.model_used) {
+                metrics.provider = provider;
+            }
+        }
 
+        let explicit_ts = parse_ts(&event.timestamp).map(|ts| ts.timestamp());
         if let Some(ts) = parse_ts(&event.timestamp) {
             metrics.timestamps.push(ts);
             last_ts = Some(ts.timestamp());
@@ -672,20 +745,72 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
             "session_meta" | "meta" => {
                 if !event.usage.is_empty() {
                     let get = |key: &str| event.usage.get(key).copied().unwrap_or(0);
-                    let (input, output, cache_w, cache_r) = (
+                    let (input, output, cache_w, cache_w_1h, cache_r) = (
                         get("input_tokens"),
                         get("output_tokens"),
                         get("cache_creation_input_tokens"),
+                        get("cache_creation_1h_input_tokens"),
                         get("cache_read_input_tokens"),
                     );
-                    pending_points.push((
-                        last_ts,
-                        input + output + cache_w + cache_r,
-                        price.cost(input, output, cache_w, cache_r),
-                    ));
+                    let event_model = if !event.model_used.is_empty()
+                        && event.model_used != "unknown"
+                        && event.model_used != "<synthetic>"
+                    {
+                        event.model_used.as_str()
+                    } else {
+                        model
+                    };
+                    let event_price = *price_cache
+                        .entry(event_model.to_string())
+                        .or_insert_with(|| pricing::lookup_price(event_model));
+                    let event_cost =
+                        event_price.cost_with_1h(input, output, cache_w, cache_w_1h, cache_r);
+                    total_event_cost += event_cost;
+
+                    // Track the highest single-turn context utilization using THAT turn's model window,
+                    // so a smaller-window turn isn't masked when a larger-window model dominates spend.
+                    let turn_prompt = input + cache_w + cache_r;
+                    if turn_prompt > 0 {
+                        let turn_limit = pricing::context_window_for(event_model).max(1);
+                        let turn_ratio = turn_prompt as f64 / turn_limit as f64;
+                        if turn_ratio > peak_util_ratio
+                            || ((turn_ratio - peak_util_ratio).abs() < 1e-9
+                                && turn_prompt > metrics.peak_prompt_tokens)
+                        {
+                            peak_util_ratio = turn_ratio;
+                            metrics.peak_prompt_tokens = turn_prompt;
+                            metrics.peak_context_limit = turn_limit;
+                        }
+                    }
+
+                    // 5m prompt cache expires after 300s idle; require explicit timestamps on
+                    // consecutive usage records so inherited timeline timestamps never fabricate gaps.
+                    let cache_w_5m = (cache_w - cache_w_1h.clamp(0, cache_w.max(0))).max(0);
+                    if let (Some(prev), Some(cur)) = (prev_usage_ts, explicit_ts) {
+                        if cur - prev > 300 && cache_w_5m >= 10_000 {
+                            metrics.cache_bust_events += 1;
+                            metrics.cache_bust_cost += event_price.cache_write_cost(cache_w_5m, 0);
+                        }
+                    }
+                    prev_usage_ts = explicit_ts;
+
+                    let model_entry = metrics
+                        .model_usage
+                        .entry(event_model.to_string())
+                        .or_default();
+                    model_entry.input += input;
+                    model_entry.output += output;
+                    model_entry.cache_write += cache_w;
+                    model_entry.cache_write_1h += cache_w_1h;
+                    model_entry.cache_read += cache_r;
+                    model_entry.cost_estimated += event_cost;
+                    model_entry.calls += 1;
+
+                    pending_points.push((last_ts, input + output + cache_w + cache_r, event_cost));
                     metrics.tokens_input += input;
                     metrics.tokens_output += output;
                     metrics.tokens_cache_w += cache_w;
+                    metrics.tokens_cache_w_1h += cache_w_1h;
                     metrics.tokens_cache_r += cache_r;
                 }
             }
@@ -735,18 +860,7 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
             }
             "tool" => {
                 metrics.tool_results += 1;
-                let mut is_error = event.is_error;
-                if !is_error && !event.content.is_empty() {
-                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&event.content) {
-                        if obj.get("success") == Some(&Value::Bool(false))
-                            || obj
-                                .get("error")
-                                .is_some_and(|value| !matches!(value, Value::Null))
-                        {
-                            is_error = true;
-                        }
-                    }
-                }
+                let is_error = diagnostics::tool_result_is_error(event);
                 if is_error {
                     metrics.tool_calls_fail += 1;
                 } else {
@@ -796,13 +910,69 @@ pub fn analyze(events: &[Event], model: &str) -> Metrics {
     if metrics.tool_calls_ok > max_ok {
         metrics.tool_calls_ok = max_ok;
     }
-    metrics.cost_estimated = round4(price.cost(
-        metrics.tokens_input,
-        metrics.tokens_output,
-        metrics.tokens_cache_w,
-        metrics.tokens_cache_r,
-    ));
-    metrics.provenance.cost = "calculated_from_tokens".to_string();
+    metrics.cache_bust_cost = round4(metrics.cache_bust_cost);
+    if has_meta_usage {
+        // Select dominant model using unrounded per-model spend before rounding rollups.
+        if metrics.model_usage.len() > 1 {
+            if let Some((dominant, _)) = metrics
+                .model_usage
+                .iter()
+                .filter(|(m, _)| !matches!(m.as_str(), "" | "default" | "unknown" | "<synthetic>"))
+                .max_by(|(lm, lu), (rm, ru)| {
+                    lu.cost_estimated
+                        .total_cmp(&ru.cost_estimated)
+                        .then_with(|| {
+                            (lu.input + lu.output + lu.cache_write + lu.cache_read)
+                                .cmp(&(ru.input + ru.output + ru.cache_write + ru.cache_read))
+                        })
+                        .then_with(|| rm.cmp(lm))
+                })
+            {
+                metrics.model_used = dominant.clone();
+                metrics.provenance.pricing_source =
+                    pricing::pricing_source_for(&metrics.model_used);
+            }
+            metrics.provenance.cost = "calculated_per_event_tokens".to_string();
+            metrics.provenance.pricing_match_status = "mixed_models".to_string();
+        } else {
+            // For a single priced usage model, align `model_used` and provenance with that model
+            // rather than an earlier zero-usage model header.
+            if let Some(sole_model) = metrics
+                .model_usage
+                .keys()
+                .next()
+                .filter(|m| !matches!(m.as_str(), "" | "default" | "unknown" | "<synthetic>"))
+                .cloned()
+            {
+                metrics.model_used = sole_model;
+                metrics.provenance.pricing_source =
+                    pricing::pricing_source_for(&metrics.model_used);
+            }
+            metrics.provenance.cost = "calculated_from_tokens".to_string();
+            metrics.provenance.pricing_match_status =
+                pricing::pricing_match_status(&metrics.model_used).to_string();
+        }
+        metrics.cost_estimated = round4(total_event_cost);
+    } else {
+        metrics.cost_estimated = round4(default_price.cost_with_1h(
+            metrics.tokens_input,
+            metrics.tokens_output,
+            metrics.tokens_cache_w,
+            metrics.tokens_cache_w_1h,
+            metrics.tokens_cache_r,
+        ));
+        metrics.provenance.cost = "calculated_from_tokens".to_string();
+        metrics.provenance.pricing_match_status =
+            pricing::pricing_match_status(&metrics.model_used).to_string();
+    }
+    for usage in metrics.model_usage.values_mut() {
+        usage.cost_estimated = round4(usage.cost_estimated);
+    }
+    if metrics.provider.is_empty() {
+        if let Some(provider) = pricing::extract_explicit_provider(&metrics.model_used) {
+            metrics.provider = provider;
+        }
+    }
     metrics
 }
 
@@ -1170,6 +1340,15 @@ pub fn canonical_sessions(sessions: &[Session]) -> Vec<Session> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GateOptions {
+    pub fail_under_health: i32,
+    pub fail_on_critical: bool,
+    pub max_tool_fail_rate: Option<f64>,
+    pub max_cost_usd: Option<f64>,
+    pub fail_on_secrets: bool,
+}
+
 pub fn evaluate_overview_gate(
     overview: &Overview,
     sessions: &[Session],
@@ -1177,23 +1356,65 @@ pub fn evaluate_overview_gate(
     fail_on_critical: bool,
     max_tool_fail_rate: Option<f64>,
 ) -> Vec<String> {
+    evaluate_overview_gate_with_options(
+        overview,
+        sessions,
+        GateOptions {
+            fail_under_health,
+            fail_on_critical,
+            max_tool_fail_rate,
+            max_cost_usd: None,
+            fail_on_secrets: false,
+        },
+    )
+}
+
+pub fn evaluate_overview_gate_with_options(
+    overview: &Overview,
+    sessions: &[Session],
+    options: GateOptions,
+) -> Vec<String> {
     let mut failures = Vec::new();
     let avg_health = average_health(sessions);
     let tool_fail_rate = tool_fail_rate(sessions);
-    if fail_under_health > 0 && avg_health < fail_under_health as f64 {
+    if options.fail_under_health > 0 && avg_health < options.fail_under_health as f64 {
         failures.push(format!(
             "average health {:.1} is below {}",
-            avg_health, fail_under_health
+            avg_health, options.fail_under_health
         ));
     }
-    if fail_on_critical && overview.critical > 0 {
+    if options.fail_on_critical && overview.critical > 0 {
         failures.push(format!("{} critical sessions found", overview.critical));
     }
-    if let Some(max_tool_fail_rate) = max_tool_fail_rate {
+    if let Some(max_tool_fail_rate) = options.max_tool_fail_rate {
         if tool_fail_rate > max_tool_fail_rate {
             failures.push(format!(
                 "tool failure rate {:.1}% exceeds {:.1}%",
                 tool_fail_rate, max_tool_fail_rate
+            ));
+        }
+    }
+    if let Some(max_cost_usd) = options.max_cost_usd {
+        if overview.total_cost > max_cost_usd {
+            failures.push(format!(
+                "total estimated cost ${:.4} exceeds ${:.4}",
+                overview.total_cost, max_cost_usd
+            ));
+        }
+    }
+    if options.fail_on_secrets {
+        let secret_hits: usize = sessions
+            .iter()
+            .flat_map(|session| &session.diagnostics.secret_findings)
+            .map(|finding| finding.count)
+            .sum();
+        if secret_hits > 0 {
+            let affected = sessions
+                .iter()
+                .filter(|session| !session.diagnostics.secret_findings.is_empty())
+                .count();
+            failures.push(format!(
+                "{secret_hits} potential secret exposure(s) found across {affected} session(s)"
             ));
         }
     }

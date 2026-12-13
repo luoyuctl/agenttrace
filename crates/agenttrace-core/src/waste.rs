@@ -1,50 +1,82 @@
 use crate::i18n::{tr, Message};
 use crate::{
-    format_cost, format_tokens, loop_waste_percent, pricing, round4, Metrics, ReportLanguage,
-    Session, VERSION,
+    format_cost, format_tokens, loop_waste_percent, pricing, round4, AlternatingLoop,
+    FileInefficiency, Metrics, ReportLanguage, RiskSignal, SecretFinding, Session, VERSION,
 };
+use serde::Serialize;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CacheEfficiency {
-    cache_read_tokens: i64,
-    total_input_tokens: i64,
-    hit_rate: f64,
-    wasted_cost: f64,
-    rating: &'static str,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub cache_write_1h_tokens: i64,
+    pub total_input_tokens: i64,
+    pub hit_rate: f64,
+    pub wasted_cost: f64,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub cache_bust_events: usize,
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub cache_bust_cost: f64,
+    pub rating: &'static str,
 }
 
-#[derive(Debug, Clone)]
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolBloatItem {
-    tool_name: String,
-    call_count: usize,
-    total_cost: f64,
-    is_redundant: bool,
+    pub tool_name: String,
+    pub call_count: usize,
+    pub total_cost: f64,
+    pub is_redundant: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolBloatAnalysis {
-    tools_per_turn: f64,
-    bloat_score: i32,
-    bloat_level: &'static str,
-    top_bloat: Vec<ToolBloatItem>,
+    pub tools_per_turn: f64,
+    pub bloat_score: i32,
+    pub bloat_level: &'static str,
+    pub top_bloat: Vec<ToolBloatItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StuckPattern {
+    #[serde(skip)]
     description: Message,
-    english: String,
-    severity: &'static str,
+    #[serde(rename = "description")]
+    pub english: String,
+    pub severity: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WasteReport {
-    cache: CacheEfficiency,
-    bloat: ToolBloatAnalysis,
-    stuck: Vec<StuckPattern>,
-    waste_score: i32,
-    waste_level: &'static str,
-    total_wasted: f64,
+    pub cache: CacheEfficiency,
+    pub bloat: ToolBloatAnalysis,
+    pub stuck: Vec<StuckPattern>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_inefficiencies: Vec<FileInefficiency>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternating_loops: Vec<AlternatingLoop>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub secret_findings: Vec<SecretFinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub risk_signals: Vec<RiskSignal>,
+    pub waste_score: i32,
+    pub waste_level: &'static str,
+    pub total_wasted: f64,
+    #[serde(skip)]
     summary: Message,
+    #[serde(skip)]
     top_actions: Vec<Message>,
 }
 
@@ -67,12 +99,22 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
                 },
             }),
     );
+    let file_inefficiencies = session.diagnostics.file_inefficiencies.clone();
+    let alternating_loops = session.diagnostics.alternating_loops.clone();
+    let secret_findings = session.diagnostics.secret_findings.clone();
+    let risk_signals = session.diagnostics.risk_signals.clone();
+
     let loop_cost = session.diagnostics.loop_cost.total_loop_cost;
     let loop_percent = loop_waste_percent(loop_cost, session.metrics.cost_estimated);
+    // Avoid double-counting overlapping cache-bust / loop / bloat estimates above session cost.
     let mut total_wasted = cache.wasted_cost + loop_cost;
     if bloat.bloat_score > 50 {
         total_wasted += session.metrics.cost_estimated * 0.05;
     }
+    if session.metrics.cost_estimated.is_finite() && session.metrics.cost_estimated > 0.0 {
+        total_wasted = total_wasted.min(session.metrics.cost_estimated);
+    }
+    total_wasted = round4(total_wasted);
 
     let mut score = match cache.rating {
         "none" => 20.0,
@@ -91,14 +133,21 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
             stuck_score += 5.0;
         }
     }
-    if stuck_score > 20.0 {
-        stuck_score = 20.0;
+    stuck_score += alternating_loops.len() as f64 * 8.0;
+    if stuck_score > 25.0 {
+        stuck_score = 25.0;
     }
     score += stuck_score;
-    if session.metrics.tokens_cache_r > 0
-        && session.metrics.tokens_input > 0
-        && session.metrics.tokens_cache_r as f64 / (session.metrics.tokens_input as f64) < 0.3
-    {
+    let file_penalty: f64 = file_inefficiencies
+        .iter()
+        .map(|item| if item.severity == "high" { 8.0 } else { 4.0 })
+        .sum::<f64>()
+        .min(20.0);
+    score += file_penalty;
+    if cache.cache_bust_events > 0 {
+        score += (cache.cache_bust_events as f64 * 4.0).min(12.0);
+    }
+    if cache.total_input_tokens >= 20_000 && cache.hit_rate < 30.0 {
         score += 6.0;
     }
     let waste_score = (score as i32).clamp(0, 100);
@@ -120,12 +169,19 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
         _ => Message::new("waste.msg.summary_red")
             .arg("wasted", format!("{total_wasted:.2}"))
             .arg("loops", format!("{loop_percent:.0}"))
-            .arg("stuck", stuck.len()),
+            .arg("stuck", stuck.len() + alternating_loops.len()),
     };
 
     let mut top_actions = Vec::new();
     if cache.rating == "none" || cache.rating == "poor" {
         top_actions.push(cache_suggestion(cache.rating));
+    }
+    if cache.cache_bust_events > 0 {
+        top_actions.push(
+            Message::new("waste.msg.cache_bust")
+                .arg("count", cache.cache_bust_events)
+                .arg("cost", format!("{:.2}", cache.cache_bust_cost)),
+        );
     }
     if bloat.bloat_level == "severe" || bloat.bloat_level == "high" {
         if let Some(top) = bloat.top_bloat.first() {
@@ -145,6 +201,45 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
                 .arg("pct", format!("{loop_percent:.0}")),
         );
     }
+    if let Some(cycle) = alternating_loops.first() {
+        top_actions.push(
+            Message::new("waste.msg.alternating_loop")
+                .arg("tool_a", &cycle.tool_a)
+                .arg("tool_b", &cycle.tool_b)
+                .arg("cycles", cycle.cycles),
+        );
+    }
+    for action in file_inefficiencies
+        .iter()
+        .filter_map(|item| match item.kind.as_str() {
+            "duplicate_read" => Some(
+                Message::new("waste.msg.duplicate_read")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "junk_dir_read" => Some(
+                Message::new("waste.msg.junk_dir_read")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "edit_churn" => Some(
+                Message::new("waste.msg.edit_churn")
+                    .arg("target", &item.target)
+                    .arg("count", item.count),
+            ),
+            "edit_without_read" => {
+                Some(Message::new("waste.msg.edit_without_read").arg("count", item.count))
+            }
+            _ => None,
+        })
+        .take(2)
+    {
+        top_actions.push(action);
+    }
+    let secret_count: usize = secret_findings.iter().map(|f| f.count).sum();
+    if secret_count > 0 {
+        top_actions.push(Message::new("waste.msg.secrets_found").arg("count", secret_count));
+    }
     if top_actions.is_empty() {
         top_actions.push(Message::new("waste.msg.optimal"));
     }
@@ -153,6 +248,10 @@ pub fn compute_waste_report(session: &Session) -> WasteReport {
         cache,
         bloat,
         stuck,
+        file_inefficiencies,
+        alternating_loops,
+        secret_findings,
+        risk_signals,
         waste_score,
         waste_level,
         total_wasted,
@@ -169,29 +268,84 @@ pub fn render_waste_report_with_language(session: &Session, language: ReportLang
     waste_report_text(&compute_waste_report(session), language)
 }
 
+pub fn render_waste_json_with_language(session: &Session, language: ReportLanguage) -> String {
+    let report = compute_waste_report(session);
+    // Deliberately omit prompt-derived `session.name` so sensitive user prompt text never leaks.
+    let payload = serde_json::json!({
+        "version": VERSION,
+        "waste_score": report.waste_score,
+        "waste_level": report.waste_level,
+        "total_wasted_usd": report.total_wasted,
+        "summary": report.summary.render_or(language, ""),
+        "cache": report.cache,
+        "bloat": report.bloat,
+        "stuck": report.stuck.iter().map(|item| serde_json::json!({
+            "severity": item.severity,
+            "description": item.description.render_or(language, &item.english),
+        })).collect::<Vec<_>>(),
+        "file_inefficiencies": report.file_inefficiencies.iter().map(|item| serde_json::json!({
+            "kind": item.kind,
+            "target": item.target,
+            "count": item.count,
+            "severity": item.severity,
+            "detail": item.detail_for(language),
+        })).collect::<Vec<_>>(),
+        "alternating_loops": report.alternating_loops.iter().map(|item| serde_json::json!({
+            "tool_a": item.tool_a,
+            "tool_b": item.tool_b,
+            "cycles": item.cycles,
+            "severity": item.severity,
+            "detail": item.detail_for(language),
+        })).collect::<Vec<_>>(),
+        "secret_findings": report.secret_findings,
+        "risk_signals": report.risk_signals,
+        "top_actions": report.top_actions.iter().map(|a| a.render_or(language, "")).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
 fn analyze_cache_efficiency(metrics: &Metrics) -> CacheEfficiency {
-    let hit_rate = if metrics.tokens_input > 0 {
-        metrics.tokens_cache_r as f64 / metrics.tokens_input as f64 * 100.0
+    // `tokens_input` is uncached input across all normalized parsers, so total prompt input
+    // is the sum of uncached input + cache write + cache read.
+    let total_prompt_input =
+        metrics.tokens_input.max(0) + metrics.tokens_cache_w.max(0) + metrics.tokens_cache_r.max(0);
+    let hit_rate = if total_prompt_input > 0 {
+        (metrics.tokens_cache_r.max(0) as f64 / total_prompt_input as f64 * 100.0).clamp(0.0, 100.0)
     } else {
         0.0
     };
-    let wasted_tokens = (metrics.tokens_input - metrics.tokens_cache_r).max(0);
     let price = pricing::lookup_price(&metrics.model_used);
-    let wasted_cost = round4(wasted_tokens as f64 / 1e6 * price.input);
+    // Only attribute uncached-input waste when prompt volume is substantial (>=20k)
+    // and cache hit rate falls below the 80% target, plus measured idle-gap cache rewrites.
+    let uncached_waste = if total_prompt_input >= 20_000 && hit_rate < 80.0 {
+        let target_cached = total_prompt_input as f64 * 0.80;
+        let shortfall = (target_cached - metrics.tokens_cache_r.max(0) as f64)
+            .clamp(0.0, metrics.tokens_input.max(0) as f64);
+        shortfall / 1e6 * (price.input - price.cr).max(0.0)
+    } else {
+        0.0
+    };
+    // Keep idle cache-bust estimates in `cache_bust_cost` separately from uncached-input waste
+    // so they are not double-counted when combined with loop waste in `total_wasted_usd`.
+    let wasted_cost = round4(uncached_waste);
     let rating = if hit_rate >= 80.0 {
         "excellent"
     } else if hit_rate >= 40.0 {
         "good"
-    } else if metrics.tokens_cache_w > 0 {
+    } else if metrics.tokens_cache_w > 0 || metrics.tokens_cache_r > 0 {
         "poor"
     } else {
         "none"
     };
     CacheEfficiency {
         cache_read_tokens: metrics.tokens_cache_r,
-        total_input_tokens: metrics.tokens_input,
+        cache_write_tokens: metrics.tokens_cache_w,
+        cache_write_1h_tokens: metrics.tokens_cache_w_1h,
+        total_input_tokens: total_prompt_input,
         hit_rate,
         wasted_cost,
+        cache_bust_events: metrics.cache_bust_events,
+        cache_bust_cost: metrics.cache_bust_cost,
         rating,
     }
 }
@@ -295,6 +449,14 @@ fn waste_report_text(report: &WasteReport, language: ReportLanguage) -> String {
             format_cost(report.cache.wasted_cost)
         ));
     }
+    if report.cache.cache_bust_events > 0 {
+        out.push_str(&format!(
+            "{}{}x ({})\n",
+            tr(language, "waste.cache_busts"),
+            report.cache.cache_bust_events,
+            format_cost(report.cache.cache_bust_cost)
+        ));
+    }
     out.push_str(&format!(
         "  {}: {}\n",
         tr(language, "waste.suggestion"),
@@ -322,9 +484,20 @@ fn waste_report_text(report: &WasteReport, language: ReportLanguage) -> String {
             redundant
         ));
     }
+    if !report.file_inefficiencies.is_empty() {
+        out.push('\n');
+        out.push_str(tr(language, "waste.file_waste"));
+        for item in report.file_inefficiencies.iter().take(6) {
+            out.push_str(&format!(
+                "  [{}] {}\n",
+                severity_label(&item.severity, language),
+                item.detail_for(language)
+            ));
+        }
+    }
     out.push('\n');
     out.push_str(tr(language, "waste.stuck"));
-    if report.stuck.is_empty() {
+    if report.stuck.is_empty() && report.alternating_loops.is_empty() {
         out.push_str(tr(language, "waste.none"));
     } else {
         for stuck in &report.stuck {
@@ -332,6 +505,35 @@ fn waste_report_text(report: &WasteReport, language: ReportLanguage) -> String {
                 "  [{}] {}\n",
                 severity_label(stuck.severity, language),
                 stuck.description.render_or(language, &stuck.english)
+            ));
+        }
+        for cycle in &report.alternating_loops {
+            out.push_str(&format!(
+                "  [{}] {}\n",
+                severity_label(&cycle.severity, language),
+                cycle.detail_for(language)
+            ));
+        }
+    }
+    if !report.secret_findings.is_empty() || !report.risk_signals.is_empty() {
+        out.push('\n');
+        out.push_str(tr(language, "waste.secrets"));
+        for finding in &report.secret_findings {
+            out.push_str(&format!(
+                "  [{}] {} ({}, {}x)\n",
+                severity_label("high", language),
+                finding.kind,
+                finding.surface,
+                finding.count
+            ));
+        }
+        for risk in &report.risk_signals {
+            out.push_str(&format!(
+                "  [{}] {} via {} ({}x)\n",
+                severity_label(&risk.severity, language),
+                risk.kind,
+                risk.tool_name,
+                risk.count
             ));
         }
     }
@@ -442,5 +644,32 @@ mod tests {
         assert!(report.contains("浪费分析"));
         assert!(report.contains("建议动作"));
         assert!(!report.contains("Waste Analysis"));
+    }
+
+    #[test]
+    fn cache_hit_rate_uses_total_prompt_input_and_never_exceeds_100() {
+        let mut metrics = Metrics {
+            model_used: "claude-sonnet-4-6".to_string(),
+            tokens_input: 500,
+            tokens_cache_w: 49_500,
+            tokens_cache_r: 950_000,
+            ..Metrics::default()
+        };
+        let eff = analyze_cache_efficiency(&metrics);
+        assert!(
+            (eff.hit_rate - 95.0).abs() < 0.01,
+            "hit_rate={}",
+            eff.hit_rate
+        );
+        assert_eq!(eff.rating, "excellent");
+        assert_eq!(eff.wasted_cost, 0.0);
+
+        // 100% cache hit (zero uncached input) must rate excellent, not none.
+        metrics.tokens_input = 0;
+        metrics.tokens_cache_w = 0;
+        metrics.tokens_cache_r = 500_000;
+        let full_hit = analyze_cache_efficiency(&metrics);
+        assert!((full_hit.hit_rate - 100.0).abs() < 0.01);
+        assert_eq!(full_hit.rating, "excellent");
     }
 }

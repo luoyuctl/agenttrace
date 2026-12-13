@@ -539,7 +539,7 @@ pub fn is_session_file_name(name: &str) -> bool {
     if name == ".aider.chat.history.md" {
         return true;
     }
-    if name.ends_with(".meta.json") {
+    if name.ends_with(".meta.json") || name.contains(".orphaned-") {
         return false;
     }
     if name.starts_with("request_dump_") || name == "sessions.json" {
